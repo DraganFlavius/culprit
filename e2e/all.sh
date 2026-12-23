@@ -4,6 +4,7 @@
 #   docker build -t culprit:e2e .
 #   docker save culprit:e2e -o agent-image.tar
 #   docker run --rm --privileged --pid=host --cgroupns=host -v "$PWD:/src" ubuntu:24.04 /src/e2e/all.sh
+# On Windows, double-click e2e/all.cmd.
 # Reports and logs end up in target/e2e.
 set -euo pipefail
 src=$(cd "$(dirname "$0")/.." && pwd); out=$src/target/e2e; image=$src/agent-image.tar
@@ -11,6 +12,7 @@ kubernetes=v1.33.13; helm=v3.18.6
 say() { printf '\n==== %s\n' "$*"; }
 [ -f "$image" ] || { echo "build the image first, see the top of $0"; exit 1; }
 
+rm -rf "$out"; mkdir -p "$out"; exec > >(tee "$out/run.log") 2>&1
 say "packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
@@ -19,7 +21,7 @@ apt-get install -y -qq --no-install-recommends ca-certificates curl gcc libc6-de
   etcd-server containerd runc containernetworking-plugins >/dev/null
 # A copy: the mounted folder can be slow and belongs to another user.
 export WORK=/tmp/culprit-e2e CARGO_TARGET_DIR=/tmp/culprit-target
-rm -rf /tmp/culprit "$out"; mkdir -p "$WORK" "$out" /tmp/culprit
+rm -rf /tmp/culprit; mkdir -p "$WORK" /tmp/culprit
 tar -C "$src" --exclude=./target --exclude=./.git --exclude=./agent-image.tar -cf - . | tar -C /tmp/culprit -xf -
 cd /tmp/culprit
 
