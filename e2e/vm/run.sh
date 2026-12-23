@@ -6,7 +6,7 @@ here=$(cd "$(dirname "$0")" && pwd); app=$(cd "$here/../.." && pwd); root=$app
 work=${WORK:-$root/target/culprit-vm}; target=${CARGO_TARGET_DIR:-$root/target}
 mkdir -p "$work"; cd "$work"
 (cd "$app/agent" && cargo build --release)
-rustc -O -g -C force-frame-pointers=yes -o checkout "$app/e2e/workloads/checkout.rs"
+(cd "$app" && rustc -O -g -C force-frame-pointers=yes -o "$work/checkout" e2e/workloads/checkout.rs) # in the project: it pins the toolchain
 gcc -O2 -g -fno-omit-frame-pointer -fno-optimize-sibling-calls -Wall -o loads "$app/e2e/workloads/loads.c"
 if ! ls kernel/boot/vmlinuz-* >/dev/null 2>&1; then
   image=$(apt-cache depends linux-image-generic | grep -oE 'linux-image-6\.8[^ ]*' | head -1)
