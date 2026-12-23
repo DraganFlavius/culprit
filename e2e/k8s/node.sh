@@ -41,6 +41,7 @@ sed -i "s/__UNIT__/$(loads calibrate)/" /k8s/shop.yaml
 kubectl apply -f /k8s/shop.yaml >/dev/null; say "shop deployed"
 for d in cache reports sessions checkout web; do kubectl -n shop rollout status deploy/$d --timeout=240s; done
 iptables-save -t nat | grep -E "DNAT" | head -4
+sleep 40 # let the shop settle: with two learning windows, its start-up would become "normal"
 kubectl create namespace culprit >/dev/null
 kubectl apply -f /k8s/culprit.yaml >/dev/null
 kubectl -n culprit rollout status ds/culprit --timeout=180s || { kubectl -n culprit describe pods | tail -30; tail -5 $L/kubelet.log; }

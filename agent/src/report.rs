@@ -160,10 +160,10 @@ fn notable(w: &WorkloadReport) -> impl Iterator<Item = &FunctionCost> {
 }
 
 fn dollars(v: f64, error: f64) -> String {
-    if v < 0.005 {
-        "-".into()
-    } else {
-        format!("${v:.2} ±{:.0}%", error * 100.0)
+    match (v, error * 100.0) {
+        (v, _) if v < 0.005 => "-".into(),
+        (_, e) if e < 0.5 => format!("${v:.2} ±<1%"),
+        (_, e) => format!("${v:.2} ±{e:.0}%"),
     }
 }
 
@@ -311,7 +311,7 @@ pub fn html(r: &Report) -> String {
     let _ = write!(
         o,
         "</table></section><footer class=\"small dim\"><p>Workload CPU is the kernel's own accounting, so it is exact. \
-         Function costs split that total using CPU samples; the ± column is the 95% sampling error. {bytes_are}</p></footer></main></body></html>"
+         Function costs split that total using CPU samples; ± is the 95% sampling error. {bytes_are}</p></footer></main></body></html>"
     );
     o
 }
@@ -379,7 +379,7 @@ fn card(o: &mut String, w: &WorkloadReport, max: f64) {
                 .collect::<String>()
         );
     }
-    o.push_str("<details><summary>Functions and traffic</summary><div class=\"scroll\"><table><tr><th>Function</th><th class=\"n\">CPU per month</th><th class=\"n\">Network per month</th></tr>");
+    o.push_str("<details><summary>Functions and traffic</summary><div class=\"scroll\"><table><tr><th>Function, per month</th><th class=\"n\">CPU</th><th class=\"n\">Network</th></tr>");
     for f in notable(w) {
         let _ = write!(
             o,
@@ -389,8 +389,8 @@ fn card(o: &mut String, w: &WorkloadReport, max: f64) {
                 .as_ref()
                 .map(|l| format!("<br><span class=\"dim\">{}</span>", esc(l)))
                 .unwrap_or_default(),
-            dollars(f.usd_month, f.error),
-            dollars(f.net_usd_month, f.net_error)
+            esc(&dollars(f.usd_month, f.error)),
+            esc(&dollars(f.net_usd_month, f.net_error))
         );
     }
     o.push_str("</table>");
