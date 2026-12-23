@@ -70,7 +70,7 @@ spec:
           image: shop:1
           env: [{ name: UNIT, value: "__UNIT__" }]
           args: ["checkout", "v1", "9999"]
-          readinessProbe: { exec: { command: ["/bin/true"] }, periodSeconds: 10 }
+          readinessProbe: { exec: { command: ["/bin/true"] }, periodSeconds: 10, timeoutSeconds: 60 }
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -86,4 +86,4 @@ spec:
           image: shop:1
           env: [{ name: UNIT, value: "__UNIT__" }]
           args: ["loads", "frontend", "9999"]
-          livenessProbe: { exec: { command: ["/bin/true"] }, periodSeconds: 10 }
+          livenessProbe: { exec: { command: ["/bin/true"] }, periodSeconds: 10, timeoutSeconds: 60 } # an emulated CPU is slow

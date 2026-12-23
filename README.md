@@ -84,8 +84,13 @@ It needs neither privileged mode nor `CAP_SYS_ADMIN`. [SECURITY.md](SECURITY.md)
 
 ```sh
 cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings
-e2e/vm/run.sh                                   # packages it needs are listed in the script
-K8SBIN=/path/to/kubernetes/bin e2e/k8s/run.sh   # after the VM test
 ```
 
-CI runs all of it on every pull request, with KVM.
+End to end, on any machine with Docker (`e2e/all.sh`): a stock Ubuntu kernel in a VM, a real Kubernetes node, and the overhead of the agent.
+
+```sh
+docker build -t culprit:e2e . && docker save culprit:e2e -o agent-image.tar
+docker run --rm --privileged --pid=host --cgroupns=host -v "$PWD:/src" ubuntu:24.04 /src/e2e/all.sh
+```
+
+CI runs the same on every pull request.
