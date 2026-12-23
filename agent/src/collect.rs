@@ -171,6 +171,7 @@ impl Collector {
     /// Takes one closed epoch out of the kernel.
     pub fn flush(&mut self, probes: &mut Probes, cfg: &Config) -> Result<()> {
         self.on_signals(probes);
+        self.symbols.new_round();
         // Both are constant within an epoch.
         let one_in = probes.knobs().cpu_one_in;
         let stack_every = u64::from(probes.knobs().stack_every.max(1));
@@ -180,10 +181,7 @@ impl Collector {
         for (key, n) in &d.cpu {
             let exe = self.evidence(key.tgid, key.cgroup).exe.clone();
             let f = if key.ustack < 0 {
-                Function {
-                    name: "[kernel]".into(),
-                    location: None,
-                }
+                Function::group("kernel")
             } else {
                 let stack = d.stacks.get(&key.ustack).unwrap_or(&empty);
                 self.symbols.owner(key.tgid, &exe, stack)
