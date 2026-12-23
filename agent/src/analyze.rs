@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    collect::{Hits, Process, Workload},
+    collect::{Hits, Process, Workload, POD_RUNTIME},
     config::{Config, UNKNOWN},
     governor::{Level, Overhead},
 };
@@ -287,7 +287,7 @@ fn one(
 
     let total = cpu_usd + net_usd;
     let traffic_exact = win.quality.overhead.level < Level::EstimatedNetwork;
-    let (verdict, explanation) = verdict(
+    let (mut verdict, mut explanation) = verdict(
         &Totals {
             cpu: cpu_usd,
             net: net_usd,
@@ -298,6 +298,13 @@ fn one(
         &risks,
         base,
     );
+    // The runtime's helpers get busy in every rollout. That is not the team's
+    // code, so only an attack counts there.
+    let cost = matches!(verdict, Verdict::CodeRegression | Verdict::CostlyTraffic);
+    if cost && w.name.ends_with(POD_RUNTIME) {
+        verdict = Verdict::Normal;
+        explanation = format!("container runtime at work: {explanation}");
+    }
 
     let known_exes = w
         .processes
@@ -628,6 +635,23 @@ mod tests {
         let w = &r.workloads[0];
         assert_eq!(w.verdict, Verdict::CodeRegression);
         assert!(w.explanation.starts_with("verify"), "{}", w.explanation);
+    }
+
+    #[test]
+    fn container_runtime_is_never_a_regression_but_can_be_attacked() {
+        let named = |mut w: Workload| {
+            w.name = "shop/checkout/(pod)".into();
+            w
+        };
+        let base = run(named(workload(1.0, &[("init", 5)])), None);
+        let busy = run(named(workload(40.0, &[("init", 200)])), Some(&base));
+        assert_eq!(busy.workloads[0].verdict, Verdict::Normal);
+        assert!(busy.workloads[0].explanation.contains("init explains"));
+        let mut w = named(workload(40.0, &[("init", 200)]));
+        w.processes.get_mut(&7).unwrap().exe = "/memfd:x (deleted)".into();
+        w.processes.get_mut(&7).unwrap().bpf_loads = 1;
+        let hit = run(w, Some(&base));
+        assert_eq!(hit.workloads[0].verdict, Verdict::SuspiciousProcess);
     }
 
     #[test]

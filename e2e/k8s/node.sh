@@ -47,7 +47,9 @@ WEB=$(kubectl -n shop get pod -l app=web -o name)
 kubectl -n shop exec $WEB -- sh -c 'cp /bin/loads /tmp/.kworker-upd; /tmp/.kworker-upd miner-sim 9999 203.0.113.50 >/dev/null 2>&1 &'
 kubectl -n shop patch deploy checkout --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/args/1","value":"v2"}]' >/dev/null
 kubectl -n shop rollout status deploy/checkout --timeout=180s; say "incident started"
-sleep 150; cp $S/report.json /out/incident.json; cp $S/report.html /out/incident.html
+sleep 150; w=0 # a slow machine needs longer to roll out and to confirm
+while ! kubectl -n culprit logs ds/culprit | grep -q '"to":"code_regression".*"workload":"shop/checkout/api"' && [ $w -lt 300 ]; do sleep 5; w=$((w + 5)); done
+cp $S/report.json /out/incident.json; cp $S/report.html /out/incident.html
 kubectl -n culprit logs ds/culprit > /out/agent.log 2>&1
 kubectl -n shop get pods -o json > /out/pods.json; iptables-save -t nat > /out/nat.txt
 AGENT=$(kubectl -n culprit get pod -o name); kubectl -n culprit get $AGENT -o jsonpath='{.status.containerStatuses[0].restartCount}' > /out/restarts

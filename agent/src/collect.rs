@@ -84,6 +84,9 @@ pub struct Collector {
     cluster: Option<Cluster>,
 }
 
+/// A pod's own cgroup, outside its containers: the container runtime's helpers.
+pub const POD_RUNTIME: &str = "(pod)";
+
 impl Collector {
     pub fn new(cluster: Option<Cluster>) -> Self {
         let mut c = Self {
@@ -306,7 +309,7 @@ impl Collector {
         let id = p.container_id.unwrap_or_default();
         match self.cluster.as_mut().and_then(|c| c.find(&p.pod_uid, &id)) {
             Some((pod, container)) => {
-                let part = container.unwrap_or("(pod)");
+                let part = container.unwrap_or(POD_RUNTIME);
                 (
                     format!("{}/{}/{part}", pod.namespace, pod.owner),
                     Some(format!("{}/{}", pod.namespace, pod.name)),
