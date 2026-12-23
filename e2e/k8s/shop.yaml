@@ -1,0 +1,89 @@
+# A second node in another zone. Only the object exists; the address behind it is
+# served by the test network, as a remote node's pods would be.
+apiVersion: v1
+kind: Node
+metadata: { name: node-b, labels: { topology.kubernetes.io/zone: eu-1b } }
+spec: { podCIDR: 10.244.9.0/24, podCIDRs: [10.244.9.0/24] }
+---
+apiVersion: v1
+kind: Namespace
+metadata: { name: shop }
+---
+# Backend in the other zone, reached only through a ClusterIP.
+apiVersion: v1
+kind: Service
+metadata: { name: orders-db, namespace: shop }
+spec: { clusterIP: 10.96.0.50, ports: [{ port: 5432, targetPort: 9000 }] }
+---
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata: { name: orders-db-1, namespace: shop, labels: { kubernetes.io/service-name: orders-db } }
+addressType: IPv4
+ports: [{ port: 9000, protocol: TCP }]
+endpoints: [{ addresses: [10.244.9.10], nodeName: node-b, zone: eu-1b, conditions: { ready: true } }]
+---
+# Backend on this node, same zone, also behind a ClusterIP.
+apiVersion: v1
+kind: Service
+metadata: { name: cache, namespace: shop }
+spec: { clusterIP: 10.96.0.60, selector: { app: cache }, ports: [{ port: 6379, targetPort: 9000 }] }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: cache, namespace: shop }
+spec:
+  selector: { matchLabels: { app: cache } }
+  template:
+    metadata: { labels: { app: cache } }
+    spec: { terminationGracePeriodSeconds: 0, containers: [{ name: cache, image: "shop:1", args: ["loads", "sink"] }] }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: reports, namespace: shop }
+spec:
+  selector: { matchLabels: { app: reports } }
+  template:
+    metadata: { labels: { app: reports } }
+    spec: { terminationGracePeriodSeconds: 0, containers: [{ name: worker, image: "shop:1", args: ["loads", "reports", "9999", "10.96.0.50", "5432"] }] }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: sessions, namespace: shop }
+spec:
+  selector: { matchLabels: { app: sessions } }
+  template:
+    metadata: { labels: { app: sessions } }
+    spec: { terminationGracePeriodSeconds: 0, containers: [{ name: worker, image: "shop:1", args: ["loads", "reports", "9999", "10.96.0.60", "6379"] }] }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: checkout, namespace: shop }
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: checkout } }
+  template:
+    metadata: { labels: { app: checkout } }
+    spec:
+      terminationGracePeriodSeconds: 0
+      containers:
+        - name: api
+          image: shop:1
+          env: [{ name: UNIT, value: "__UNIT__" }]
+          args: ["checkout", "v1", "9999"]
+          readinessProbe: { exec: { command: ["/bin/true"] }, periodSeconds: 10 }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: web, namespace: shop }
+spec:
+  selector: { matchLabels: { app: web } }
+  template:
+    metadata: { labels: { app: web } }
+    spec:
+      terminationGracePeriodSeconds: 0
+      containers:
+        - name: web
+          image: shop:1
+          env: [{ name: UNIT, value: "__UNIT__" }]
+          args: ["loads", "frontend", "9999"]
+          livenessProbe: { exec: { command: ["/bin/true"] }, periodSeconds: 10 }

@@ -1,0 +1,86 @@
+{{- $config := required "config is required: --set-file config=prices.toml (start from config/prices.example.toml)" .Values.config }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}
+  namespace: {{ .Release.Namespace }}
+data:
+  prices.toml: |
+    {{- $config | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ .Release.Name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: culprit
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: culprit
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  updateStrategy: {{ toJson .Values.updateStrategy }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: culprit
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/config: {{ sha256sum $config }} # new prices restart the agent
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ .Release.Name }}
+      hostPID: true      # to name programs and their functions
+      hostNetwork: true  # to read the node's address translations
+      dnsPolicy: ClusterFirstWithHostNet
+      priorityClassName: {{ .Values.priorityClassName }}
+      tolerations: {{ toJson .Values.tolerations }}
+      nodeSelector: {{ toJson .Values.nodeSelector }}
+      affinity: {{ toJson .Values.affinity }}
+      imagePullSecrets: {{ toJson .Values.imagePullSecrets }}
+      containers:
+        - name: agent
+          {{- with .Values.image }}
+          image: "{{ .repository }}{{ if .digest }}@{{ .digest }}{{ else }}:{{ .tag | default $.Chart.AppVersion }}{{ end }}"
+          imagePullPolicy: {{ .pullPolicy }}
+          {{- end }}
+          args: ["daemon", "--prices", "/etc/culprit/prices.toml", "--state", "/var/lib/culprit"]
+          env:
+            - { name: NODE_NAME, valueFrom: { fieldRef: { fieldPath: spec.nodeName } } }
+            {{- with .Values.clickhouse.secretName }}
+            - name: CLICKHOUSE_PASSWORD
+              valueFrom: { secretKeyRef: { name: {{ . }}, key: {{ $.Values.clickhouse.secretKey }} } }
+            {{- end }}
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            seccompProfile: { type: RuntimeDefault }
+            capabilities:
+              drop: ["ALL"]
+              # Not privileged and no SYS_ADMIN.
+              add:
+                - BPF                 # load programs and maps
+                - PERFMON             # sample CPU, attach probes
+                - NET_ADMIN           # read the connection table
+                - SYS_PTRACE          # read other processes' executable names
+                - DAC_READ_SEARCH     # read binaries inside containers for symbols
+                - CHECKPOINT_RESTORE  # symbols of binaries deleted after start
+          resources: {{ toJson .Values.resources }}
+          volumeMounts:
+            - { name: config, mountPath: /etc/culprit, readOnly: true }
+            - { name: state, mountPath: /var/lib/culprit }
+            - { name: cgroup, mountPath: /sys/fs/cgroup, readOnly: true }
+            - { name: tracing, mountPath: /sys/kernel/tracing, readOnly: true }
+      volumes:
+        - { name: config, configMap: { name: {{ .Release.Name }} } }
+        - { name: state, hostPath: { path: {{ .Values.stateDir }}, type: DirectoryOrCreate } }
+        - { name: cgroup, hostPath: { path: /sys/fs/cgroup } }
+        - { name: tracing, hostPath: { path: /sys/kernel/tracing } }

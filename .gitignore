@@ -1,0 +1,5 @@
+/target
+# Reports and local price sheets hold customer data.
+/report.json
+/report.html
+/prices.toml

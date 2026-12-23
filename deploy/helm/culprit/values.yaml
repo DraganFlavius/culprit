@@ -1,0 +1,31 @@
+image:
+  repository: culprit
+  tag: ""        # default: the chart's appVersion
+  digest: ""     # sha256:...; wins over the tag
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# Required. The agent's TOML config, prices included:
+#   helm install culprit deploy/helm/culprit --set-file config=prices.toml
+config: ""
+
+# Secret holding the ClickHouse password; used when the config has [clickhouse].
+clickhouse:
+  secretName: ""
+  secretKey: password
+
+# Baseline, last report and unsent batches survive restarts here, on the node.
+stateDir: /var/lib/culprit
+
+resources:
+  requests: { cpu: 20m, memory: 128Mi }
+  limits: { memory: 384Mi }
+
+priorityClassName: system-node-critical
+tolerations: [{ operator: Exists }]
+nodeSelector: {}
+affinity: {}
+podLabels: {}
+podAnnotations: {}
+updateStrategy:
+  rollingUpdate: { maxUnavailable: 10% }

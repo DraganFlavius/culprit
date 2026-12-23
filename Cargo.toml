@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = ["agent", "common"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license-file = "LICENSE"
+repository = "https://github.com/DraganFlavius/culprit"
+publish = false
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
+panic = "abort"

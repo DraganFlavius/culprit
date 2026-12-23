@@ -1,0 +1,366 @@
+//! One agent, one question per workload: why does it cost this much, and is the
+//! reason code, traffic, or an attacker?
+
+mod alerts;
+mod analyze;
+mod baseline;
+mod cgroup_path;
+mod collect;
+mod config;
+mod conntrack;
+mod export;
+mod governor;
+mod k8s;
+mod net;
+mod probes;
+mod report;
+mod symbols;
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{bail, Context, Result};
+
+use analyze::{analyze, Known, Quality, Report, Window};
+use baseline::{write_atomic, Baseline};
+use collect::Collector;
+use config::Config;
+use governor::{Governor, Level};
+use probes::{Probes, DROP_NAMES};
+
+const USAGE: &str = "\
+culprit report --prices FILE [--seconds 60] [--baseline report.json] [--out DIR]
+culprit daemon --prices FILE --state DIR
+
+report  observes once and writes report.json and report.html
+daemon  repeats every window, learns each workload's baseline, exports, reports changes
+
+Read-only: it never blocks or changes a workload. Needs a kernel with BTF and
+CAP_BPF, CAP_PERFMON, CAP_NET_ADMIN, CAP_SYS_PTRACE, CAP_DAC_READ_SEARCH.";
+
+/// Kernel maps are drained and our own cost is checked this often.
+const TICK: Duration = Duration::from_secs(5);
+const POLL: Duration = Duration::from_millis(100);
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_stop(_: libc::c_int) {
+    STOP.store(true, Ordering::Relaxed);
+}
+
+#[derive(Default)]
+struct Args {
+    daemon: bool,
+    prices: PathBuf,
+    seconds: Option<u64>,
+    baseline: Option<PathBuf>,
+    out: PathBuf,
+}
+
+fn args(mut it: impl Iterator<Item = String>) -> Result<Args> {
+    let mut a = Args {
+        out: ".".into(),
+        ..Default::default()
+    };
+    a.daemon = match it.next().as_deref() {
+        Some("report") => false,
+        Some("daemon") => true,
+        _ => bail!("{USAGE}"),
+    };
+    let (mut prices, mut state) = (None, None);
+    while let Some(flag) = it.next() {
+        let mut val = || it.next().with_context(|| format!("{flag} needs a value"));
+        match (flag.as_str(), a.daemon) {
+            ("--prices", _) => prices = Some(val()?),
+            ("--seconds", false) => a.seconds = Some(val()?.parse().context("--seconds")?),
+            ("--baseline", false) => a.baseline = Some(val()?.into()),
+            ("--out", false) => a.out = val()?.into(),
+            ("--state", true) => state = Some(val()?),
+            _ => bail!("unknown option {flag}\n\n{USAGE}"),
+        }
+    }
+    a.prices = prices.context("--prices is required")?.into();
+    if a.daemon {
+        a.out = state.context("--state is required")?.into();
+    }
+    anyhow::ensure!(a.seconds != Some(0), "--seconds must be at least 1");
+    Ok(a)
+}
+
+/// The measuring half: probes, collector and governor moving in step.
+struct Engine {
+    cfg: Config,
+    probes: Probes,
+    collector: Collector,
+    governor: Governor,
+    vcpus: usize,
+    dropped: [u64; DROP_NAMES.len()],
+    note: Option<String>,
+}
+
+impl Engine {
+    fn start(mut cfg: Config) -> Result<Self> {
+        let mut note = None;
+        let cluster = match k8s::Cluster::connect() {
+            None => None,
+            Some(Err(e)) => {
+                note = Some(format!("not connected: {e:#}"));
+                None
+            }
+            Some(Ok(mut c)) => {
+                c.refresh(false);
+                match c.zones() {
+                    Ok(z) => note = Some(learn_zones(&mut cfg, z)),
+                    Err(e) => note = Some(format!("zones unknown: {e:#}")),
+                }
+                Some(c)
+            }
+        };
+        let vcpus = thread::available_parallelism()?.get();
+        let probes = Probes::start(&cfg, cfg.agent.hz, Level::Full.knobs())?;
+        let governor = Governor::new(cfg.agent.budget_percent, vcpus);
+        let collector = Collector::new(cluster);
+        let dropped = probes.drops();
+        Ok(Self {
+            cfg,
+            probes,
+            collector,
+            governor,
+            vcpus,
+            dropped,
+            note,
+        })
+    }
+
+    /// Observes for `length` and returns the finished report.
+    fn window(&mut self, length: Duration, known: &Known, export_lost: u64) -> Result<Report> {
+        let started = Instant::now();
+        let deadline = started + length;
+        let mut tick = started + TICK;
+        while Instant::now() < deadline && !STOP.load(Ordering::Relaxed) {
+            thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
+            self.collector.on_signals(&mut self.probes);
+            if Instant::now() >= tick {
+                // Drain first: every epoch then has one detail level throughout.
+                self.collector.flush(&mut self.probes, &self.cfg)?;
+                self.governor.check(&mut self.probes)?;
+                self.probes.track_nat();
+                tick = Instant::now() + TICK;
+            }
+        }
+        self.collector.flush(&mut self.probes, &self.cfg)?;
+        let seconds = started.elapsed().as_secs_f64();
+        let workloads = self.collector.take_window(&self.cfg);
+        let unknown = self.probes.unknown_zone();
+        if workloads.iter().any(|w| w.traffic.contains_key(&unknown)) {
+            // IPVS edits the connection table without calling our probe.
+            let _ = self.probes.sync_conntrack();
+        }
+        let (overhead, agent_cpu_seconds) = self.governor.take();
+        let now = self.probes.drops();
+        let lost: BTreeMap<String, u64> = DROP_NAMES
+            .iter()
+            .zip(now.iter().zip(&self.dropped))
+            .filter(|(_, (now, before))| now > before)
+            .map(|(n, (now, before))| (n.to_string(), now - before))
+            .collect();
+        self.dropped = now;
+        let kubernetes = match (self.collector.cluster_status(), &self.note) {
+            (Some(s), Some(n)) => Some(format!("{s}; {n}")),
+            (Some(s), None) => Some(s.into()),
+            (None, n) => n.clone(),
+        };
+        let win = Window {
+            unix_time: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+            seconds,
+            vcpus: self.vcpus,
+            hz: self.cfg.agent.hz,
+            agent_cpu_seconds,
+            agent_tgid: std::process::id(),
+            quality: Quality {
+                overhead,
+                nat: self.probes.nat_status.clone(),
+                kubernetes,
+                lost,
+                unpriced_bytes: 0,
+                export_lost_rows: export_lost,
+            },
+        };
+        Ok(analyze(&self.cfg, &win, &workloads, known))
+    }
+}
+
+/// Uses the cluster's own node zones when the price sheet names classes for them.
+fn learn_zones(cfg: &mut Config, z: k8s::Zones) -> String {
+    let id = |n: &Option<String>| n.as_ref().and_then(|n| cfg.class_id(n));
+    let (same, cross) = (
+        id(&cfg.kubernetes.same_zone_class),
+        id(&cfg.kubernetes.cross_zone_class),
+    );
+    let Some(own) = z.own else {
+        return "this node has no topology.kubernetes.io/zone label".into();
+    };
+    let mut learned = Vec::new();
+    learned.extend(
+        same.into_iter()
+            .flat_map(|c| z.same.iter().map(move |n| (c, n.clone()))),
+    );
+    learned.extend(
+        cross
+            .into_iter()
+            .flat_map(|c| z.cross.iter().map(move |n| (c, n.clone()))),
+    );
+    let n = learned.len();
+    cfg.learn_cidrs(learned);
+    format!("zone {own}, {n} ranges learned from nodes")
+}
+
+fn save(r: &Report, dir: &Path) -> Result<()> {
+    write_atomic(&dir.join("report.json"), &serde_json::to_vec_pretty(r)?)?;
+    write_atomic(&dir.join("report.html"), report::html(r).as_bytes())
+}
+
+fn once(a: &Args, cfg: Config) -> Result<()> {
+    let known = match &a.baseline {
+        None => Known::new(),
+        Some(p) => {
+            let text = fs::read_to_string(p).with_context(|| format!("read {}", p.display()))?;
+            let r =
+                serde_json::from_str(&text).with_context(|| format!("parse {}", p.display()))?;
+            baseline::known(&r)
+        }
+    };
+    let seconds = a.seconds.unwrap_or(cfg.agent.window_seconds);
+    let mut engine = Engine::start(cfg)?;
+    eprintln!("watching for {seconds}s ...");
+    let r = engine.window(Duration::from_secs(seconds), &known, 0)?;
+    save(&r, &a.out)?;
+    print!("{}", report::text(&r));
+    Ok(())
+}
+
+fn daemon(a: &Args, cfg: Config) -> Result<()> {
+    let length = Duration::from_secs(cfg.agent.window_seconds);
+    let (need, confirm) = (cfg.agent.learn_windows, cfg.agent.confirm_windows);
+    let file = a.out.join("baseline.json");
+    let mut baseline = Baseline::load(&file)?;
+    let mut exporter = cfg
+        .clickhouse
+        .clone()
+        .map(|c| export::Exporter::start(c, &a.out))
+        .transpose()?;
+    let node = std::env::var("NODE_NAME").unwrap_or_else(|_| {
+        fs::read_to_string("/proc/sys/kernel/hostname")
+            .map_or("unknown".into(), |h| h.trim().into())
+    });
+    let mut engine = Engine::start(cfg)?;
+    let mut tracker = alerts::Tracker::default();
+    eprintln!(
+        "watching {node}, one report every {}s ...",
+        length.as_secs()
+    );
+    while !STOP.load(Ordering::Relaxed) {
+        let lost = exporter.as_ref().map_or(0, export::Exporter::lost_rows);
+        let mut r = engine.window(length, &baseline.known(need), lost)?;
+        let changes = tracker.settle(&mut r, confirm);
+        save(&r, &a.out)?;
+        if let Some(e) = &mut exporter {
+            // A full disk must not stop the measuring.
+            if let Err(err) = export::rows(&r, &node).and_then(|rows| e.push(r.unix_time, &rows)) {
+                eprintln!("export: {err:#}");
+            }
+        }
+        for c in changes {
+            let w = &r.workloads[c.workload];
+            let line = serde_json::json!({ "time": r.unix_time, "node": node, "workload": w.name,
+                "from": c.from, "to": c.to, "usd_month": w.usd_month, "explanation": w.explanation });
+            println!("{line}");
+        }
+        // A window cut short by shutdown is not a typical one.
+        if !STOP.load(Ordering::Relaxed) && baseline.observe(&r, need) {
+            baseline.save(&file)?;
+            let left = baseline.learning(need);
+            if left == 0 {
+                eprintln!("baseline learned for all workloads seen so far");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run() -> Result<()> {
+    let a = args(std::env::args().skip(1))?;
+    let cfg = Config::load(&a.prices)?;
+    fs::create_dir_all(&a.out).with_context(|| format!("create {}", a.out.display()))?;
+    // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
+    unsafe {
+        libc::signal(libc::SIGTERM, on_stop as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_stop as *const () as libc::sighandler_t);
+    }
+    if a.daemon {
+        daemon(&a, cfg)
+    } else {
+        once(&a, cfg)
+    }
+}
+
+fn main() -> ExitCode {
+    match std::env::args().nth(1).as_deref() {
+        Some("--version") => {
+            println!("culprit {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        Some("--help") => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        _ => {}
+    }
+    let result = run();
+    if std::env::var_os("CULPRIT_MEMORY").is_some() {
+        eprintln!(
+            "peak memory {:.1} MiB",
+            governor::usage().ru_maxrss as f64 / 1024.0
+        );
+    }
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(s: &str) -> Result<Args> {
+        args(s.split_whitespace().map(String::from))
+    }
+
+    #[test]
+    fn command_line() {
+        let a = parse("report --prices p.toml --seconds 5 --out d").unwrap();
+        assert!(!a.daemon && a.seconds == Some(5) && a.out == Path::new("d"));
+        assert!(parse("daemon --prices p.toml --state s").unwrap().daemon);
+        for bad in [
+            "",
+            "--prices p",
+            "report",
+            "daemon --prices p",
+            "report --prices p --seconds 0",
+            "daemon --prices p --state s --out x",
+        ] {
+            assert!(parse(bad).is_err(), "accepted: {bad}");
+        }
+    }
+}

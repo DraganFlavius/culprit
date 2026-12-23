@@ -1,0 +1,11 @@
+[package]
+name = "culprit-abi"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Kernel/user-space ABI of culprit, defined once"
+
+[lints]
+workspace = true

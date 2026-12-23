@@ -1,0 +1,823 @@
+//! Money and risk. Pure functions over collected facts: no kernel, no I/O.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    collect::{Hits, Process, Workload},
+    config::{Config, UNKNOWN},
+    governor::{Level, Overhead},
+};
+
+const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+pub const HOURS_PER_MONTH: f64 = 730.0;
+/// Below this a relative change is noise, not news.
+const MIN_DELTA_USD_MONTH: f64 = 0.50;
+const REGRESSION: f64 = 0.40;
+pub const SUSPICIOUS: u32 = 60;
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Normal,
+    CodeRegression,
+    CostlyTraffic,
+    SuspiciousProcess,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct FunctionCost {
+    pub name: String,
+    pub location: Option<String>,
+    pub cores: f64,
+    pub usd_month: f64,
+    /// 95% sampling error, as a fraction of the value.
+    pub error: f64,
+    pub baseline_usd_month: Option<f64>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct TrafficCost {
+    pub class: String,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    pub usd_month: f64,
+    pub top_function: Option<String>,
+    #[serde(default)]
+    pub top_peer: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct ProcessRisk {
+    pub pid: u32,
+    pub exe: String,
+    pub score: u32,
+    pub cores: f64,
+    pub usd_month: f64,
+    pub reasons: Vec<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct WorkloadReport {
+    pub name: String,
+    #[serde(default)]
+    pub pods: BTreeSet<String>,
+    pub cores: f64,
+    pub cpu_usd_month: f64,
+    pub net_usd_month: f64,
+    /// Bytes were counted, not estimated. Only then may traffic be compared.
+    #[serde(default = "yes")]
+    pub traffic_exact: bool,
+    pub usd_month: f64,
+    pub baseline_usd_month: Option<f64>,
+    pub verdict: Verdict,
+    pub explanation: String,
+    pub functions: Vec<FunctionCost>,
+    pub traffic: Vec<TrafficCost>,
+    pub risks: Vec<ProcessRisk>,
+    /// Executables and destinations seen; becomes the next run's "known good".
+    pub known_exes: BTreeSet<String>,
+    pub known_peers: BTreeSet<String>,
+    #[serde(default)]
+    pub known_habits: BTreeSet<String>,
+}
+
+/// How far the numbers in this report can be trusted. Measured every window.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[serde(default)]
+pub struct Quality {
+    pub overhead: Overhead,
+    pub nat: String,
+    pub kubernetes: Option<String>,
+    /// Records the kernel could not keep, by kind. Empty means nothing was lost.
+    pub lost: BTreeMap<String, u64>,
+    /// Private traffic whose zone is unknown: counted, listed, not priced.
+    pub unpriced_bytes: u64,
+    pub export_lost_rows: u64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Report {
+    #[serde(default)]
+    pub unix_time: u64,
+    pub node: String,
+    pub node_usd_month: f64,
+    pub vcpus: usize,
+    pub seconds: f64,
+    pub hz: u64,
+    pub idle_cores: f64,
+    pub idle_usd_month: f64,
+    pub agent_cores: f64,
+    pub agent_usd_month: f64,
+    pub net_usd_month: f64,
+    #[serde(default)]
+    pub quality: Quality,
+    pub workloads: Vec<WorkloadReport>,
+}
+
+pub struct Window {
+    pub unix_time: u64,
+    pub seconds: f64,
+    pub vcpus: usize,
+    pub hz: u64,
+    pub agent_cpu_seconds: f64,
+    pub agent_tgid: u32,
+    pub quality: Quality,
+}
+
+/// The first datagram of a flow leaves before NAT has picked a backend, so a few
+/// unpriced bytes are normal. Below this they stay in the JSON only.
+pub const NOTABLE_BYTES: u64 = 1 << 20;
+
+/// What each workload looked like when it was healthy.
+pub type Known = HashMap<String, WorkloadReport>;
+
+pub fn analyze(cfg: &Config, win: &Window, workloads: &[Workload], known: &Known) -> Report {
+    let core_month = cfg.node.hourly_usd / win.vcpus as f64 * HOURS_PER_MONTH;
+    let mut out: Vec<WorkloadReport> = workloads
+        .iter()
+        .map(|w| one(cfg, win, core_month, w, known.get(&w.name)))
+        .filter(|w| {
+            w.usd_month >= 0.005
+                || w.risks.iter().any(|r| r.score >= SUSPICIOUS)
+                || w.traffic
+                    .iter()
+                    .any(|t| t.class == UNKNOWN && t.tx_bytes + t.rx_bytes >= NOTABLE_BYTES)
+        })
+        .collect();
+    out.sort_by(|a, b| b.usd_month.total_cmp(&a.usd_month));
+
+    let agent_cores = win.agent_cpu_seconds / win.seconds;
+    let used: f64 = workloads.iter().map(|w| w.cpu_seconds).sum::<f64>() / win.seconds;
+    let idle = (win.vcpus as f64 - used).max(0.0);
+    let mut quality = win.quality.clone();
+    quality.unpriced_bytes = out
+        .iter()
+        .flat_map(|w| &w.traffic)
+        .filter(|t| t.class == UNKNOWN)
+        .map(|t| t.tx_bytes + t.rx_bytes)
+        .sum();
+    Report {
+        unix_time: win.unix_time,
+        node: cfg.node.label.clone(),
+        node_usd_month: cfg.node.hourly_usd * HOURS_PER_MONTH,
+        vcpus: win.vcpus,
+        seconds: win.seconds,
+        hz: win.hz,
+        idle_cores: idle,
+        idle_usd_month: idle * core_month,
+        agent_cores,
+        agent_usd_month: agent_cores * core_month,
+        net_usd_month: out.iter().map(|w| w.net_usd_month).sum(),
+        quality,
+        workloads: out,
+    }
+}
+
+fn one(
+    cfg: &Config,
+    win: &Window,
+    core_month: f64,
+    w: &Workload,
+    base: Option<&WorkloadReport>,
+) -> WorkloadReport {
+    let mut cpu_seconds = w.cpu_seconds;
+    let mut samples = w.samples;
+    if let Some(me) = w.processes.get(&win.agent_tgid) {
+        cpu_seconds = (cpu_seconds - win.agent_cpu_seconds).max(0.0);
+        samples -= me.samples;
+    }
+    let cores = cpu_seconds / win.seconds;
+    let cpu_usd = cores * core_month;
+    let per_sample = if samples > 0 {
+        cores / samples as f64
+    } else {
+        0.0
+    };
+
+    let mut by_fn: HashMap<&str, (Hits, HashMap<&str, u64>)> = HashMap::new();
+    for (_, p) in w
+        .processes
+        .iter()
+        .filter(|(pid, _)| **pid != win.agent_tgid)
+    {
+        for (f, n) in &p.functions {
+            let e = by_fn.entry(f.name.as_str()).or_default();
+            e.0.weight += n.weight;
+            e.0.seen += n.seen;
+            if let Some(l) = &f.location {
+                *e.1.entry(l.as_str()).or_default() += n.weight;
+            }
+        }
+    }
+    let mut functions: Vec<FunctionCost> = by_fn
+        .into_iter()
+        .map(|(name, (n, lines))| {
+            let c = n.weight as f64 * per_sample;
+            let share = n.weight as f64 / samples as f64;
+            FunctionCost {
+                name: name.to_string(),
+                location: lines
+                    .into_iter()
+                    .max_by_key(|(l, n)| (*n, *l))
+                    .map(|(l, _)| l.into()),
+                cores: c,
+                usd_month: c * core_month,
+                error: 1.96 * ((1.0 - share).max(0.0) / n.seen as f64).sqrt(),
+                baseline_usd_month: base.map(|b| {
+                    b.functions
+                        .iter()
+                        .find(|x| x.name == name)
+                        .map_or(0.0, |x| x.usd_month)
+                }),
+            }
+        })
+        .collect();
+    functions.sort_by(|a, b| b.usd_month.total_cmp(&a.usd_month));
+
+    let scale = HOURS_PER_MONTH * 3600.0 / win.seconds / GB;
+    let mut traffic: Vec<TrafficCost> = w
+        .traffic
+        .iter()
+        .filter_map(|(id, (tx, rx))| {
+            let c = cfg.classes().get(usize::from(*id))?;
+            Some(TrafficCost {
+                class: c.name.clone(),
+                tx_bytes: *tx,
+                rx_bytes: *rx,
+                usd_month: (*tx as f64 * c.tx_usd_per_gb + *rx as f64 * c.rx_usd_per_gb) * scale,
+                top_function: top(&w.traffic_by_function, *id).map(|f| f.name.clone()),
+                top_peer: top(&w.traffic_by_peer, *id).cloned(),
+            })
+        })
+        .collect();
+    traffic.sort_by(|a, b| b.usd_month.total_cmp(&a.usd_month));
+    let net_usd: f64 = traffic.iter().map(|t| t.usd_month).sum();
+
+    let mut risks: Vec<ProcessRisk> = w
+        .processes
+        .iter()
+        .filter(|(pid, _)| **pid != win.agent_tgid)
+        .filter_map(|(pid, p)| {
+            let c = p.samples as f64 * per_sample;
+            if cfg.risk.trusts(&w.name) {
+                return None;
+            }
+            let (score, reasons) = score(cfg, p, c, base);
+            (score > 0).then(|| ProcessRisk {
+                pid: *pid,
+                exe: p.exe.clone(),
+                score,
+                cores: c,
+                usd_month: c * core_month,
+                reasons,
+            })
+        })
+        .collect();
+    risks.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then(b.usd_month.total_cmp(&a.usd_month))
+    });
+
+    let total = cpu_usd + net_usd;
+    let traffic_exact = win.quality.overhead.level < Level::EstimatedNetwork;
+    let (verdict, explanation) = verdict(
+        &Totals {
+            cpu: cpu_usd,
+            net: net_usd,
+            exact: traffic_exact,
+        },
+        &functions,
+        &traffic,
+        &risks,
+        base,
+    );
+
+    let known_exes = w
+        .processes
+        .values()
+        .map(|p| p.exe.clone())
+        .filter(|e| !e.is_empty())
+        .collect();
+    let known_peers = w
+        .processes
+        .values()
+        .flat_map(|p| p.connects.keys().map(|(a, port, _)| format!("{a}:{port}")))
+        .collect();
+    let known_habits = w.processes.values().flat_map(|p| habits(cfg, p)).collect();
+    functions.truncate(8);
+    WorkloadReport {
+        name: w.name.clone(),
+        pods: w.pods.clone(),
+        cores,
+        cpu_usd_month: cpu_usd,
+        net_usd_month: net_usd,
+        traffic_exact,
+        usd_month: total,
+        baseline_usd_month: base.map(|b| b.usd_month),
+        verdict,
+        explanation,
+        functions,
+        traffic,
+        risks,
+        known_exes,
+        known_peers,
+        known_habits,
+    }
+}
+
+/// The heaviest entry of one class. Ties break by value so reports are stable.
+fn top<T: Ord>(m: &HashMap<(u16, T), u64>, class: u16) -> Option<&T> {
+    m.iter()
+        .filter(|((c, _), _)| *c == class)
+        .max_by(|((_, a), n), ((_, b), k)| n.cmp(k).then(b.cmp(a)))
+        .map(|((_, t), _)| t)
+}
+
+/// Things a program does habitually. Seen in the baseline, they are its job.
+fn habits(cfg: &Config, p: &Process) -> BTreeSet<String> {
+    let mut h: BTreeSet<String> = p.sensitive.iter().map(|f| format!("open {f}")).collect();
+    if p.bpf_loads > 0 {
+        h.insert("load eBPF".into());
+    }
+    if p.connects
+        .keys()
+        .any(|(a, _, _)| cfg.risk.metadata_addrs.contains(a))
+    {
+        h.insert("query metadata".into());
+    }
+    h
+}
+
+/// Additive and explainable: every point comes with the sentence that earned it.
+/// One kind of evidence scores once, however often it repeats.
+fn score(
+    cfg: &Config,
+    p: &Process,
+    cores: f64,
+    base: Option<&WorkloadReport>,
+) -> (u32, Vec<String>) {
+    let mut s = 0;
+    let mut why = Vec::new();
+    let mut add = |points: u32, reason: String| {
+        s += points;
+        why.push(reason);
+    };
+    if p.exe.starts_with("/memfd:") {
+        add(50, "runs from memory, no file on disk".into());
+    } else if let Some(d) = cfg
+        .risk
+        .writable_dirs
+        .iter()
+        .find(|d| p.exe.starts_with(*d))
+    {
+        add(40, format!("executable lives in {d}"));
+    } else if p.exe.ends_with(" (deleted)") {
+        add(15, "executable was deleted after start".into());
+    }
+    let unknown = !p.exe.is_empty() && base.is_some_and(|b| !b.known_exes.contains(&p.exe));
+    if unknown {
+        let how = if p.fresh { "started just now, " } else { "" };
+        add(15, format!("{how}absent from baseline"));
+        if cores >= 0.25 {
+            add(15, format!("burns {cores:.2} cores"));
+        }
+    }
+    // A known program keeps its habits; a stranger does not inherit them.
+    let usual = |h: &str| !unknown && base.is_some_and(|b| b.known_habits.contains(h));
+    for h in habits(cfg, p).iter().filter(|h| !usual(h)) {
+        match h.as_str() {
+            // Almost no application does this; rootkits do.
+            "load eBPF" => add(50, format!("loaded {} eBPF program(s)", p.bpf_loads)),
+            "query metadata" => add(
+                25,
+                "queried the cloud metadata service (IAM credentials)".into(),
+            ),
+            open => add(25, format!("opened {}", open.trim_start_matches("open "))),
+        }
+    }
+    let peers = |pick: &dyn Fn(&str, u16) -> bool| -> Vec<String> {
+        p.connects
+            .keys()
+            .filter(|(a, port, class)| *class == 0 && pick(a, *port))
+            .map(|(a, port, _)| format!("{a}:{port}"))
+            .collect()
+    };
+    let more = |v: &[String]| {
+        if v.len() > 1 {
+            format!(" and {} more", v.len() - 1)
+        } else {
+            String::new()
+        }
+    };
+    let mining = peers(&|_, port| cfg.risk.mining_ports.contains(&port));
+    if let Some(m) = mining.first() {
+        add(
+            20,
+            format!(
+                "connected to {m}{}, a common mining-pool port",
+                more(&mining)
+            ),
+        );
+    }
+    let new = peers(&|a, port| {
+        !cfg.risk.mining_ports.contains(&port)
+            && base.is_some_and(|b| !b.known_peers.contains(&format!("{a}:{port}")))
+    });
+    if let Some(n) = new.first() {
+        add(10, format!("new internet destination {n}{}", more(&new)));
+    }
+    (s.min(100), why)
+}
+
+/// Other parts may have shrunk, so one cause can exceed the net change.
+fn part(cause: f64, delta: f64) -> String {
+    if cause >= delta * 0.99 {
+        format!("all of the ${delta:.2}/month increase")
+    } else {
+        format!("${cause:.2} of the ${delta:.2}/month increase")
+    }
+}
+
+struct Totals {
+    cpu: f64,
+    net: f64,
+    exact: bool,
+}
+
+/// Security first, then cost. Traffic is compared only while it is counted
+/// exactly: an estimate may inform, it may not accuse.
+fn verdict(
+    now: &Totals,
+    functions: &[FunctionCost],
+    traffic: &[TrafficCost],
+    risks: &[ProcessRisk],
+    base: Option<&WorkloadReport>,
+) -> (Verdict, String) {
+    if let Some(r) = risks.iter().find(|r| r.score >= SUSPICIOUS) {
+        return (
+            Verdict::SuspiciousProcess,
+            format!(
+                "{} (pid {}) costs ${:.2}/month and scores {}/100",
+                r.exe, r.pid, r.usd_month, r.score
+            ),
+        );
+    }
+    let quiet = risks.first().map_or("nothing suspicious".to_string(), |r| {
+        format!(
+            "weak signal only: {} ({}/100)",
+            r.reasons.join(", "),
+            r.score
+        )
+    });
+    let Some(b) = base else {
+        return (Verdict::Normal, format!("no baseline yet; {quiet}"));
+    };
+    let exact = now.exact && b.traffic_exact;
+    let (total, before, what) = if exact {
+        (now.cpu + now.net, b.usd_month, "cost matches the baseline")
+    } else {
+        (
+            now.cpu,
+            b.cpu_usd_month,
+            "CPU cost matches the baseline, traffic not compared because it was not counted exactly",
+        )
+    };
+    let delta = total - before;
+    if delta < MIN_DELTA_USD_MONTH || delta < before * REGRESSION {
+        return (Verdict::Normal, format!("{what}; {quiet}"));
+    }
+    let grew = |f: &FunctionCost| f.usd_month - f.baseline_usd_month.unwrap_or(0.0);
+    if now.cpu - b.cpu_usd_month >= delta / 2.0 {
+        let top = functions.iter().max_by(|a, b| grew(a).total_cmp(&grew(b)));
+        let text = top.map_or_else(String::new, |f| {
+            let at = f
+                .location
+                .as_ref()
+                .map(|l| format!(" at {l}"))
+                .unwrap_or_default();
+            format!("{}{at} explains {}; {quiet}", f.name, part(grew(f), delta))
+        });
+        return (Verdict::CodeRegression, text);
+    }
+    let old = |c: &str| {
+        b.traffic
+            .iter()
+            .find(|t| t.class == c)
+            .map_or(0.0, |t| t.usd_month)
+    };
+    let grew = |t: &TrafficCost| t.usd_month - old(&t.class);
+    let top = traffic.iter().max_by(|a, b| grew(a).total_cmp(&grew(b)));
+    let text = top.map_or_else(String::new, |t| {
+        let by = t
+            .top_function
+            .as_ref()
+            .map(|f| format!(", sent by {f}"))
+            .unwrap_or_default();
+        format!(
+            "{} traffic{by} explains {}; {quiet}",
+            t.class,
+            part(grew(t), delta)
+        )
+    });
+    (Verdict::CostlyTraffic, text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::symbols::Function;
+
+    fn cfg() -> Config {
+        Config::parse(
+            r#"
+            [node]
+            hourly_usd = 0.10
+            label = "test"
+            [internet]
+            tx_usd_per_gb = 0.09
+            rx_usd_per_gb = 0.0
+            [[class]]
+            name = "cross-az"
+            cidrs = ["10.0.2.0/24"]
+            tx_usd_per_gb = 0.01
+            rx_usd_per_gb = 0.01
+            "#,
+        )
+        .unwrap()
+    }
+
+    fn win() -> Window {
+        Window {
+            unix_time: 0,
+            seconds: 100.0,
+            vcpus: 2,
+            hz: 49,
+            agent_cpu_seconds: 0.0,
+            agent_tgid: 1,
+            quality: Quality::default(),
+        }
+    }
+
+    fn workload(cpu: f64, funcs: &[(&str, u64)]) -> Workload {
+        let functions: HashMap<_, _> = funcs
+            .iter()
+            .map(|(n, c)| {
+                (
+                    Function {
+                        name: n.to_string(),
+                        location: None,
+                    },
+                    Hits {
+                        weight: *c,
+                        seen: *c,
+                    },
+                )
+            })
+            .collect();
+        let samples = funcs.iter().map(|(_, c)| c).sum();
+        let p = Process {
+            exe: "/app/svc".into(),
+            samples,
+            functions,
+            ..Default::default()
+        };
+        Workload {
+            name: "svc".into(),
+            cpu_seconds: cpu,
+            samples,
+            processes: BTreeMap::from([(7, p)]),
+            ..Default::default()
+        }
+    }
+
+    fn run(w: Workload, base: Option<&Report>) -> Report {
+        let known = base.map(crate::baseline::known).unwrap_or_default();
+        analyze(&cfg(), &win(), &[w], &known)
+    }
+
+    #[test]
+    fn workloads_plus_idle_equal_the_node_price() {
+        let r = run(workload(60.0, &[("a", 100)]), None);
+        let cpu: f64 = r.workloads.iter().map(|w| w.cpu_usd_month).sum();
+        assert!((cpu + r.idle_usd_month - r.node_usd_month).abs() < 1e-9);
+    }
+
+    #[test]
+    fn function_costs_sum_to_the_exact_container_cost() {
+        let r = run(workload(60.0, &[("a", 75), ("b", 25)]), None);
+        let w = &r.workloads[0];
+        let sum: f64 = w.functions.iter().map(|f| f.usd_month).sum();
+        assert!((sum - w.cpu_usd_month).abs() < 1e-9);
+        assert!((w.functions[0].cores - 0.45).abs() < 1e-9);
+    }
+
+    #[test]
+    fn code_regression_names_the_function() {
+        let base = run(workload(10.0, &[("verify", 10), ("other", 40)]), None);
+        let r = run(
+            workload(40.0, &[("verify", 160), ("other", 40)]),
+            Some(&base),
+        );
+        let w = &r.workloads[0];
+        assert_eq!(w.verdict, Verdict::CodeRegression);
+        assert!(w.explanation.starts_with("verify"), "{}", w.explanation);
+    }
+
+    #[test]
+    fn traffic_growth_is_not_blamed_on_code() {
+        let base = run(workload(10.0, &[("a", 50)]), None);
+        let mut w = workload(10.0, &[("a", 50)]);
+        w.traffic.insert(1, (50 * 1024 * 1024 * 1024, 0));
+        let r = run(w, Some(&base));
+        assert_eq!(r.workloads[0].verdict, Verdict::CostlyTraffic);
+    }
+
+    #[test]
+    fn a_cause_never_exceeds_the_increase_it_explains() {
+        assert_eq!(part(12.42, 12.18), "all of the $12.18/month increase");
+        assert_eq!(part(7.0, 12.0), "$7.00 of the $12.00/month increase");
+    }
+
+    #[test]
+    fn same_behaviour_is_normal() {
+        let base = run(workload(10.0, &[("a", 50)]), None);
+        let r = run(workload(11.0, &[("a", 55)]), Some(&base));
+        assert_eq!(r.workloads[0].verdict, Verdict::Normal);
+    }
+
+    #[test]
+    fn miner_beats_every_cost_explanation() {
+        let base = run(workload(10.0, &[("a", 50)]), None);
+        let mut w = workload(80.0, &[("a", 50)]);
+        let p = Process {
+            exe: "/tmp/.x".into(),
+            fresh: true,
+            samples: 350,
+            connects: BTreeMap::from([(("203.0.113.50".into(), 3333, 0), 1)]),
+            ..Default::default()
+        };
+        w.samples += 350;
+        w.processes.insert(9, p);
+        let r = run(w, Some(&base));
+        let w = &r.workloads[0];
+        assert_eq!(w.verdict, Verdict::SuspiciousProcess);
+        assert_eq!(w.risks[0].pid, 9);
+        assert_eq!(w.risks[0].score, 90);
+        assert_eq!(w.risks[0].reasons.len(), 4);
+    }
+
+    #[test]
+    fn miner_that_predates_the_agent_is_still_caught() {
+        let base = run(workload(10.0, &[("a", 50)]), None);
+        let mut w = workload(80.0, &[("a", 50)]);
+        let p = Process {
+            exe: "/dev/shm/x".into(),
+            samples: 350,
+            ..Default::default()
+        };
+        w.samples += 350;
+        w.processes.insert(9, p);
+        assert_eq!(
+            run(w, Some(&base)).workloads[0].verdict,
+            Verdict::SuspiciousProcess
+        );
+    }
+
+    #[test]
+    fn unknown_program_loading_ebpf_is_an_attack() {
+        let base = run(workload(10.0, &[("a", 50)]), None);
+        let mut w = workload(10.0, &[("a", 50)]);
+        let p = Process {
+            exe: "/usr/bin/rk".into(),
+            bpf_loads: 2,
+            ..Default::default()
+        };
+        w.processes.insert(9, p);
+        assert_eq!(
+            run(w, Some(&base)).workloads[0].verdict,
+            Verdict::SuspiciousProcess
+        );
+    }
+
+    #[test]
+    fn one_weak_signal_never_raises_the_alarm() {
+        let base = run(workload(10.0, &[("a", 50)]), None);
+        let mut w = workload(10.0, &[("a", 50)]);
+        w.processes
+            .get_mut(&7)
+            .unwrap()
+            .connects
+            .insert(("198.51.100.7".into(), 443, 0), 1);
+        let r = run(w, Some(&base));
+        assert_eq!(r.workloads[0].verdict, Verdict::Normal);
+        assert_eq!(r.workloads[0].risks[0].score, 10);
+        assert!(r.workloads[0].explanation.contains("weak signal"));
+    }
+
+    fn with(mut w: Workload, change: impl FnOnce(&mut Process)) -> Workload {
+        change(w.processes.get_mut(&7).unwrap());
+        w
+    }
+
+    #[test]
+    fn a_crawler_with_many_new_destinations_is_not_an_attacker() {
+        let base = run(workload(10.0, &[("a", 50)]), None);
+        let w = with(workload(10.0, &[("a", 50)]), |p| {
+            p.connects = (1..=50)
+                .map(|i| ((format!("198.51.100.{i}"), 443, 0), 1))
+                .collect();
+        });
+        let r = run(w, Some(&base));
+        assert_eq!(r.workloads[0].verdict, Verdict::Normal);
+        assert_eq!(r.workloads[0].risks[0].score, 10);
+    }
+
+    #[test]
+    fn habits_are_forgiven_to_the_program_that_has_them_only() {
+        let habit = |p: &mut Process| {
+            p.sensitive = vec!["/var/run/secrets/kubernetes.io/serviceaccount/token".into()];
+            p.connects = BTreeMap::from([(("169.254.169.254".into(), 80, 1), 1)]);
+            p.bpf_loads = 1;
+        };
+        let base = run(with(workload(10.0, &[("a", 50)]), habit), None);
+        let same = run(with(workload(10.0, &[("a", 50)]), habit), Some(&base));
+        assert!(same.workloads[0].risks.is_empty());
+
+        let mut w = workload(10.0, &[("a", 50)]);
+        let mut thief = Process {
+            exe: "/usr/bin/curl".into(),
+            ..Default::default()
+        };
+        habit(&mut thief);
+        w.processes.insert(9, thief);
+        let r = run(w, Some(&base));
+        assert_eq!(r.workloads[0].verdict, Verdict::SuspiciousProcess);
+        assert_eq!(r.workloads[0].risks[0].pid, 9);
+    }
+
+    #[test]
+    fn unknown_zone_traffic_is_reported_but_never_priced() {
+        let mut w = workload(10.0, &[("a", 50)]);
+        let unknown = cfg().unknown_zone();
+        w.traffic.insert(unknown, (5 << 30, 1 << 30));
+        let r = run(w, None);
+        assert_eq!(r.net_usd_month, 0.0);
+        assert_eq!(r.quality.unpriced_bytes, 6 << 30);
+        assert_eq!(r.workloads[0].traffic[0].class, UNKNOWN);
+    }
+
+    fn at_level(level: Level, w: Workload, base: &Report) -> WorkloadReport {
+        let mut win = win();
+        win.quality.overhead.level = level;
+        analyze(&cfg(), &win, &[w], &crate::baseline::known(base))
+            .workloads
+            .remove(0)
+    }
+
+    #[test]
+    fn estimated_or_paused_traffic_never_raises_a_cost_alarm() {
+        let base = run(workload(10.0, &[("a", 50)]), None);
+        for level in [Level::EstimatedNetwork, Level::NetworkPaused] {
+            let mut w = workload(10.0, &[("a", 50)]);
+            w.traffic.insert(1, (50 << 30, 0));
+            let r = at_level(level, w, &base);
+            assert_eq!(r.verdict, Verdict::Normal);
+            assert!(r.explanation.contains("traffic not compared"));
+        }
+    }
+
+    #[test]
+    fn an_inexact_baseline_is_not_used_to_accuse_traffic() {
+        let mut base = run(workload(10.0, &[("a", 50)]), None);
+        base.workloads[0].traffic_exact = false;
+        let mut w = workload(10.0, &[("a", 50)]);
+        w.traffic.insert(1, (50 << 30, 0));
+        assert_eq!(at_level(Level::Full, w, &base).verdict, Verdict::Normal);
+    }
+
+    #[test]
+    fn a_code_bug_is_still_found_while_the_network_is_paused() {
+        let mut heavy = workload(10.0, &[("a", 50)]);
+        heavy.traffic.insert(1, (50 << 30, 0));
+        let base = run(heavy, None);
+        let r = at_level(Level::NetworkPaused, workload(40.0, &[("a", 200)]), &base);
+        assert_eq!(r.verdict, Verdict::CodeRegression);
+        assert!(r.explanation.starts_with("a explains"), "{}", r.explanation);
+    }
+
+    #[test]
+    fn missing_or_negative_prices_are_rejected() {
+        assert!(Config::parse("[node]\nhourly_usd=0.1\nlabel='x'").is_err());
+        assert!(Config::parse(
+            "[node]\nhourly_usd=-1.0\nlabel='x'\n[internet]\ntx_usd_per_gb=0.0\nrx_usd_per_gb=0.0"
+        )
+        .is_err());
+    }
+}

@@ -1,0 +1,7 @@
+apiVersion: v2
+name: culprit
+description: Per-node agent that names the culprit behind a cloud cost change
+type: application
+version: 0.2.0
+appVersion: "0.2.0"
+kubeVersion: ">=1.25.0-0"

@@ -1,0 +1,12 @@
+Copyright (c) 2026 Dragan Flavius. All rights reserved.
+
+This repository is private and confidential. No permission is granted to use,
+copy, modify or distribute any part of it without the written consent of the
+copyright holder, except for the files below, which carry their own licence:
+
+  ebpf/                     GPL-2.0-only OR BSD-2-Clause
+                            (the kernel accepts these helpers only from
+                            GPL-compatible programs)
+  agent/src/cgroup_path.rs  Apache-2.0, from Neuromesh
+
+The licence texts are in LICENSES/. Third-party crates keep their own licences.

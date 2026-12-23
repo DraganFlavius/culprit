@@ -1,0 +1,34 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["config"],
+  "properties": {
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repository": { "type": "string", "minLength": 1 },
+        "tag": { "type": "string" },
+        "digest": { "type": "string", "pattern": "^(sha256:[0-9a-f]{64})?$" },
+        "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] }
+      }
+    },
+    "imagePullSecrets": { "type": "array", "items": { "type": "object" } },
+    "config": { "type": "string" },
+    "clickhouse": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": { "secretName": { "type": "string" }, "secretKey": { "type": "string" } }
+    },
+    "stateDir": { "type": "string", "pattern": "^/." },
+    "resources": { "type": "object" },
+    "priorityClassName": { "type": "string" },
+    "tolerations": { "type": "array" },
+    "nodeSelector": { "type": "object" },
+    "affinity": { "type": "object" },
+    "podLabels": { "type": "object" },
+    "podAnnotations": { "type": "object" },
+    "updateStrategy": { "type": "object" }
+  }
+}

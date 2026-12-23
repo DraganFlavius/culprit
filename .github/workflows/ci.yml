@@ -1,0 +1,86 @@
+# Runs on pull requests, weekly and on demand. Merges to main are not tested a
+# second time: private repositories pay for runner minutes.
+name: CI
+on:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang libbpf-dev
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: shellcheck -S error e2e/vm/run.sh e2e/vm/scenario.sh e2e/k8s/run.sh e2e/k8s/node.sh e2e/workloads/overhead.sh
+      - name: Helm chart
+        run: |
+          helm lint --strict deploy/helm/culprit --set-file config=config/prices.example.toml
+          helm template t deploy/helm/culprit --set-file config=config/prices.example.toml --set clickhouse.secretName=ch > /dev/null
+          if helm template t deploy/helm/culprit > /dev/null 2>&1; then echo "chart must refuse to install without prices"; exit 1; fi
+      - name: Dependencies (advisories, licences, sources)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+
+  end-to-end:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      WORK: ${{ github.workspace }}/target/culprit-vm
+      KUBERNETES: v1.33.13
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libbpf-dev qemu-system-x86 busybox-static cpio zstd \
+            iproute2 iptables etcd-server containernetworking-plugins kmod e2fsprogs
+          sudo chmod 666 /dev/kvm
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Stock Ubuntu 6.8 kernel in a VM
+        run: e2e/vm/run.sh
+      - name: Overhead on this runner
+        run: |
+          export PATH="$PWD/target/release:$WORK:$PATH"
+          { echo "### Overhead, $(uname -r), $(nproc) vCPU"; echo '```'
+            sudo env "PATH=$PATH" PRICES=config/prices.example.toml sh e2e/workloads/overhead.sh
+            echo "with 20 s for the governor to react:"
+            sudo env "PATH=$PATH" PRICES=config/prices.example.toml WARM=20 sh e2e/workloads/overhead.sh
+            echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Container image
+        run: docker build -t culprit:e2e . && docker save culprit:e2e -o "$WORK/agent-image.tar"
+      - name: Kubernetes binaries
+        run: |
+          mkdir -p "$WORK/k8sbin" && cd "$WORK/k8sbin"
+          for b in kube-apiserver kube-controller-manager kube-scheduler kube-proxy kubelet kubectl; do
+            curl -fsSLO "https://dl.k8s.io/$KUBERNETES/bin/linux/amd64/$b"
+            echo "$(curl -fsSL "https://dl.k8s.io/$KUBERNETES/bin/linux/amd64/$b.sha256")  $b" | sha256sum -c
+          done
+          chmod +x ./*
+      - name: Kubernetes node, installed from the image and the chart
+        run: K8SBIN="$WORK/k8sbin" AGENT_IMAGE="$WORK/agent-image.tar" e2e/k8s/run.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: end-to-end
+          retention-days: 14
+          path: |
+            ${{ env.WORK }}/*console.log
+            ${{ env.WORK }}/result/out
+            ${{ env.WORK }}/k8s-result/out

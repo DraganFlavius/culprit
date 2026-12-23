@@ -1,0 +1,52 @@
+# Example price sheet. Replace with your real rates (AWS CUR, GCP billing export,
+# savings plans, spot). The agent refuses to start without one.
+
+[node]
+label = "m7i.large, us-east-1, on-demand (example price)"
+hourly_usd = 0.1008
+
+# Anything public that no CIDR below matches. A private address that no CIDR
+# matches is reported as "unknown-zone" and never priced.
+[internet]
+tx_usd_per_gb = 0.09
+rx_usd_per_gb = 0.0
+
+[[class]]
+name = "same-az"
+cidrs = ["10.0.1.0/24"]
+tx_usd_per_gb = 0.0
+rx_usd_per_gb = 0.0
+
+# Charged in each direction; the other end's node reports its own half.
+[[class]]
+name = "cross-az"
+cidrs = ["10.0.2.0/24", "10.0.3.0/24"]
+tx_usd_per_gb = 0.01
+rx_usd_per_gb = 0.01
+
+[[class]]
+name = "metadata"
+cidrs = ["169.254.0.0/16"]
+tx_usd_per_gb = 0.0
+rx_usd_per_gb = 0.0
+
+[kubernetes]
+# Pod and node ranges are learned from node objects and sorted into these classes.
+same_zone_class = "same-az"
+cross_zone_class = "cross-az"
+# Needed only when a class above covers your Service range.
+# service_cidrs = ["10.96.0.0/12"]
+
+[agent]
+budget_percent = 1.0   # of the whole node; above it the agent sheds detail
+window_seconds = 60
+learn_windows = 60     # one hour before a workload is compared with its past
+confirm_windows = 3    # a cost change must last this long; an attack never waits
+
+[risk]
+# Workloads whose job is to look suspicious.
+# trusted_workloads = ["kube-system/cilium/*"]
+
+# [clickhouse]          # password from CLICKHOUSE_PASSWORD; table in deploy/clickhouse.sql
+# url = "http://clickhouse.observability:8123"
+# table = "culprit.windows"
