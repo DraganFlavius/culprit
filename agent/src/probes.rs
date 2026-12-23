@@ -122,7 +122,7 @@ impl Probes {
         let me = std::process::id();
         let unknown_zone = cfg.unknown_zone();
         let mut bpf = EbpfLoader::new()
-            .btf(Some(&btf))
+            .btf(&btf)
             .override_global("AGENT_TGID", &me, true)
             .override_global("UNKNOWN_ZONE", &u32::from(unknown_zone), true)
             .load(OBJECT)
@@ -135,7 +135,7 @@ impl Probes {
             let bytes = path.as_bytes();
             anyhow::ensure!(bytes.len() < key.len(), "sensitive path too long: {path}");
             key[..bytes.len()].copy_from_slice(bytes);
-            sensitive.insert(key, 1, 0)?;
+            sensitive.insert(&key, &1, 0)?;
         }
 
         let mut take = |n: &'static str| bpf.take_map(n).context(n);
@@ -176,7 +176,7 @@ impl Probes {
         for (id, cidr) in cfg.cidrs() {
             let (addr, len) = parse_cidr(cidr)?;
             self.zones
-                .insert(&LpmKey::new(len, addr), u32::from(id), 0)
+                .insert(&LpmKey::new(len, addr), &u32::from(id), 0)
                 .with_context(|| format!("zone {cidr}"))?;
         }
         Ok(())
@@ -313,7 +313,7 @@ impl Probes {
                 class_id: class,
                 at: boot_seconds(),
             });
-            self.nat.insert(key, val, 0)?;
+            self.nat.insert(&key, &val, 0)?;
             n += 1;
             if t.proto == libc::IPPROTO_UDP as u8 {
                 // Same rule as in the probe, for sockets that never connect().
@@ -327,7 +327,7 @@ impl Probes {
                 {
                     val.0.class_id = self.unknown_zone;
                 }
-                self.nat.insert(key, val, 0)?;
+                self.nat.insert(&key, &val, 0)?;
             }
         }
         Ok(n)
@@ -359,7 +359,7 @@ impl Probes {
             cpu_one_in: self.knobs.cpu_one_in,
             net_one_in: self.knobs.net_one_in,
         });
-        Ok(self.ctrl.set(0, c, 0)?)
+        Ok(self.ctrl.set(0, &c, 0)?)
     }
 
     /// Closes the current epoch and returns all of it.
