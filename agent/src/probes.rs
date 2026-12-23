@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Loads the eBPF object, attaches probes and drains its maps without a race.
 
 use std::{collections::HashMap as Map, net::IpAddr, path::Path, time::Duration};

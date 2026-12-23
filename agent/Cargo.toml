@@ -2,7 +2,7 @@
 name = "culprit"
 version.workspace = true
 edition.workspace = true
-license-file.workspace = true
+license = "Apache-2.0 AND (GPL-2.0-only OR BSD-2-Clause)" # embeds the eBPF object
 repository.workspace = true
 publish.workspace = true
 description = "One eBPF agent that answers: what does this code cost, and is it an attack?"

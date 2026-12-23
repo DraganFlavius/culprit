@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! One agent, one question per workload: why does it cost this much, and is the
 //! reason code, traffic, or an attacker?
 

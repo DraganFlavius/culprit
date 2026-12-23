@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Money and risk. Pure functions over collected facts: no kernel, no I/O.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};

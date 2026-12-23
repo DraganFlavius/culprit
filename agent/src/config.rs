@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Prices, network classes, risk policy. No price is hard-coded: the engine
 //! refuses to run without a price sheet, so a report can never show made-up money.
 

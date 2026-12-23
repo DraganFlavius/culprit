@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Turns drained kernel counters into per-workload facts, one window at a time.
 //!
 //! Container CPU comes from the kernel's own accounting (cgroup cpu.stat), so it

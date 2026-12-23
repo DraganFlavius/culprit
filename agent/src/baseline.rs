@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Learns what healthy looks like, per workload, and keeps it across restarts.
 
 use std::{

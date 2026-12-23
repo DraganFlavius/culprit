@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Demo service. `v1` derives the signing key once; `v2` ships a classic bug:
 //! it derives the key again on every request. Prints its own CPU ground truth.
 use std::{env, thread, time::{Duration, Instant}};

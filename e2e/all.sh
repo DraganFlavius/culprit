@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Every end-to-end test, from a bare Ubuntu 24.04 container. CI and laptops run
+# Every test, from a bare Ubuntu 24.04 container. CI and laptops run
 # the same three commands; without KVM it still works, several times slower:
 #   docker build -t culprit:e2e .
 #   docker save culprit:e2e -o agent-image.tar
@@ -57,6 +57,7 @@ overhead() {
 failed=()
 stage() { say "$1"; bash -euo pipefail -c "$2" || failed+=("$1"); } # one failure must not hide the next
 export -f overhead
+stage "format, lints and unit tests" "rustc --version; cargo fmt --all --check; cargo clippy --workspace --all-targets --locked -- -D warnings; cargo test --workspace --locked"
 stage "stock Ubuntu 5.15 kernel in a VM" "KERNEL=5.15 e2e/vm/run.sh"
 save 5.15
 stage "stock Ubuntu 6.8 kernel in a VM" e2e/vm/run.sh # last: the Kubernetes test boots this one

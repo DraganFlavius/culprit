@@ -1,9 +1,10 @@
-# Runs on pull requests and on demand. Merges to main are not tested a second
-# time: private repositories pay for runner minutes. New advisories reach us
-# through Dependabot alerts, which are free.
 name: CI
 on:
   pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 3 * * 1" # new advisories, new kernels on the runners
   workflow_dispatch:
 
 permissions:
@@ -11,7 +12,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -25,28 +26,43 @@ jobs:
         with: { persist-credentials: false }
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang libbpf-dev
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
-      - run: shellcheck -S error e2e/all.sh e2e/vm/run.sh e2e/vm/scenario.sh e2e/k8s/run.sh e2e/k8s/node.sh e2e/workloads/overhead.sh
-      - name: Helm chart
+      - name: One compiler version everywhere
         run: |
-          helm lint --strict deploy/helm/culprit --set-file config=config/prices.example.toml
-          helm template t deploy/helm/culprit --set-file config=config/prices.example.toml --set clickhouse.secretName=ch > /dev/null
-          if helm template t deploy/helm/culprit > /dev/null 2>&1; then echo "chart must refuse to install without prices"; exit 1; fi
+          want=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          grep -q "^FROM rust:$want-" Dockerfile || { echo "Dockerfile does not use Rust $want"; exit 1; }
+      - run: make check
       - name: Dependencies (advisories, licences, sources)
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
 
-  end-to-end:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
+  # The probes must load and measure on the runner's own, newer kernel too.
+  runner-kernel:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - name: Container image
-        run: docker build -t culprit:e2e . && docker save culprit:e2e -o agent-image.tar
-      - name: VM, Kubernetes and overhead
-        run: docker run --rm --privileged --pid=host --cgroupns=host -v "$PWD:/src" ubuntu:24.04 /src/e2e/all.sh
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang libbpf-dev
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: make check-kernel
+      - run: cargo test --workspace --locked
+      - run: make build
+      - name: Measure this machine for 10 seconds
+        run: |
+          sudo target/release/culprit report --prices config/prices.example.toml --seconds 10 --out out
+          python3 -c 'import json; r = json.load(open("out/report.json")); assert r["workloads"] and any(f["cores"] > 0 for w in r["workloads"] for f in w["functions"]), r'
+
+  end-to-end:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Linux 5.15 and 6.8, a Kubernetes node, the overhead
+        run: make e2e
       - name: Overhead summary
         run: |
           { echo "### Overhead on this runner"; sed 's/^/    /' target/e2e/overhead.txt; } >> "$GITHUB_STEP_SUMMARY"

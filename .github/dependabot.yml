@@ -1,13 +1,25 @@
 version: 2
+
+# The compiler version lives in two files. They only make sense together.
+multi-ecosystem-groups:
+  toolchain:
+    schedule: { interval: monthly }
+
 updates:
+  - package-ecosystem: rust-toolchain
+    directory: /
+    patterns: ["*"]
+    multi-ecosystem-group: toolchain
+  - package-ecosystem: docker
+    directory: /
+    patterns: ["*"]
+    multi-ecosystem-group: toolchain
   - package-ecosystem: cargo
     directory: /
     schedule: { interval: monthly }
-    groups: { crates: { patterns: ["*"] } }
+    groups: # aya breaks its API between 0.x releases, so it comes on its own
+      crates: { patterns: ["*"], exclude-patterns: ["aya"] }
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: monthly }
     groups: { actions: { patterns: ["*"] } }
-  - package-ecosystem: docker
-    directory: /
-    schedule: { interval: monthly }

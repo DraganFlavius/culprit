@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Address -> function and line, cached per process so each stack is resolved once.
 
 use std::collections::HashMap;

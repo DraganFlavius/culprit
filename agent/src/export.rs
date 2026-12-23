@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Ships what every workload and function cost to ClickHouse in the customer's cloud.
 //!
 //! Rows go to disk first, so a database outage or an agent restart loses nothing

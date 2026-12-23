@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Turns window-by-window verdicts into findings worth waking someone for.
 //! An attack counts at once. A cost change must last: a rollout, a cron job or a
 //! cold cache makes one window expensive and is nobody's problem.

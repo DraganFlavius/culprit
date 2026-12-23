@@ -5,7 +5,7 @@ members = ["agent", "common"]
 [workspace.package]
 version = "0.2.0"
 edition = "2021"
-license-file = "LICENSE"
+license = "Apache-2.0"
 repository = "https://github.com/DraganFlavius/culprit"
 publish = false
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Terminal and HTML output. Process names and paths come from the observed
 //! machine, so an attacker can choose them: every dynamic string is escaped.
 
