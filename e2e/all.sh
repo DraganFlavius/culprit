@@ -42,12 +42,19 @@ fi
 save() { cp -r "$WORK"/*console.log "$WORK"/result/out "$out/" 2>/dev/null || true; cp -r "$WORK/k8s-result/out" "$out/kubernetes" 2>/dev/null || true; }
 trap save EXIT
 [ -w /dev/kvm ] && say "KVM is available" || say "no KVM: emulating the CPU"
-say "stock Ubuntu 6.8 kernel in a VM"; e2e/vm/run.sh
-say "Kubernetes node, installed from the image and the chart"; AGENT_IMAGE=$image e2e/k8s/run.sh
-say "overhead on this machine: $(uname -r), $(nproc) CPUs"
-mountpoint -q /sys/kernel/tracing || mount -t tracefs tracefs /sys/kernel/tracing
 export PATH="$CARGO_TARGET_DIR/release:$WORK:$PATH" PRICES=config/prices.example.toml
-sh e2e/workloads/overhead.sh | tee "$out/overhead.txt"
-echo "with 20 s for the governor to react:" | tee -a "$out/overhead.txt"
-WARM=20 sh e2e/workloads/overhead.sh | tee -a "$out/overhead.txt"
+overhead() {
+  mountpoint -q /sys/kernel/tracing || mount -t tracefs tracefs /sys/kernel/tracing
+  echo "exact counting, no budget:"; sed 's/^budget_percent.*/budget_percent = 100.0/' $PRICES > /tmp/free.toml
+  PRICES=/tmp/free.toml sh e2e/workloads/overhead.sh
+  echo "with the 1% budget, 20 s after the flood starts:"
+  WARM=20 sh e2e/workloads/overhead.sh
+}
+failed=()
+stage() { say "$1"; bash -euo pipefail -c "$2" || failed+=("$1"); } # one failure must not hide the next
+export -f overhead
+stage "stock Ubuntu 6.8 kernel in a VM" e2e/vm/run.sh
+stage "Kubernetes node, installed from the image and the chart" "AGENT_IMAGE='$image' e2e/k8s/run.sh"
+stage "overhead on this machine: $(uname -r), $(nproc) CPUs" "overhead | tee '$out/overhead.txt'"
+if [ ${#failed[@]} -gt 0 ]; then printf 'FAILED: %s\n' "${failed[@]}"; exit 1; fi
 say "all passed"

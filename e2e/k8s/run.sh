@@ -21,7 +21,7 @@ for n in iptables iptables-save iptables-restore ip6tables ip6tables-save ip6tab
 cp loads kfs/bin/loads
 mkdir -p kfs/usr/lib/x86_64-linux-gnu; cp -r /usr/lib/x86_64-linux-gnu/xtables kfs/usr/lib/x86_64-linux-gnu/
 cp -L /usr/lib/cni/{bridge,host-local,loopback,portmap} kfs/opt/cni/bin/
-for b in $(find kfs/usr kfs/sbin kfs/bin kfs/opt -type f); do ldd "$b" 2>/dev/null | grep -oE '/[^ ]+' || true; done | sort -u |
+for b in $(find kfs/usr kfs/sbin kfs/bin kfs/opt kfs/k8s -type f); do ldd "$b" 2>/dev/null | grep -oE '/[^ ]+' || true; done | sort -u |
   while read -r lib; do case $lib in *ld-linux*) cp -L "$lib" kfs/lib64/ ;; *) [ ! -f "$lib" ] || cp -L "$lib" kfs/lib/x86_64-linux-gnu/ ;; esac; done
 cp -r "kernel/lib/modules/$kver" kfs/lib/modules/; depmod -b kfs "$kver"
 # Images: pause, the demo shop and the agent itself.

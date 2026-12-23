@@ -207,8 +207,9 @@ int main(int c, char **v)
 		int s = dial(v[3], 3333); (void)s;
 		duty(hash_nonce, 55, 100, secs);
 	} else if (!strcmp(role, "cpu-bench")) {
-		uint64_t n = 60000000; double t = now(CLOCK_MONOTONIC); sink_value = mix(1, n);
-		printf("%.4f\n", now(CLOCK_MONOTONIC) - t);
+		uint64_t rounds = 0; double start = now(CLOCK_MONOTONIC);
+		for (; now(CLOCK_MONOTONIC) - start < secs; rounds++) sink_value = mix(rounds, 100000);
+		printf("%.0f\n", rounds / (now(CLOCK_MONOTONIC) - start));
 	} else if (!strcmp(role, "net-bench")) {
 		char *buf = calloc(1, 4096); int s = dial(v[3], 9000); uint64_t calls = 0;
 		double start = now(CLOCK_MONOTONIC);

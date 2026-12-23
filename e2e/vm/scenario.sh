@@ -71,5 +71,5 @@ echo "### governor: a flood it cannot afford"
 loads sink & S=$!; sleep 1; in_cg reports-worker loads net-bench 40 127.0.0.1 >/dev/null &
 agent governor 35; fin; clean; kill $S; sleep 1
 echo "### overhead"; sed 's/^budget_percent.*/budget_percent = 100.0/' /prices.toml > /tmp/free.toml
-PRICES=/tmp/free.toml sh /overhead.sh; echo "with the 1% budget:"; PRICES=/prices.toml ROUNDS=4 WARM=16 sh /overhead.sh
+PRICES=/tmp/free.toml ROUNDS=4 sh /overhead.sh; echo "with the 1% budget:"; PRICES=/prices.toml ROUNDS=4 WARM=16 sh /overhead.sh
 echo "### END"
