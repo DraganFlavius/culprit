@@ -13,7 +13,7 @@ use std::{
         Arc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
@@ -268,6 +268,15 @@ impl Exporter {
         }
     }
 
+    /// Call before exiting. A node removed by the autoscaler takes its disk along,
+    /// so the last rows must leave now. What cannot is sent after a restart.
+    pub fn finish(&self, limit: Duration) {
+        let end = Instant::now() + limit;
+        while !batches(&self.spool).is_empty() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     pub fn lost_rows(&self) -> u64 {
         self.lost.load(Ordering::Relaxed)
     }
@@ -395,6 +404,32 @@ mod tests {
             assert!((sum(&api(&w), field) - sum(&api(&f), field)).abs() < 1e-12);
         }
         assert_eq!(api(&f).len(), 3); // a, b and the rest
+    }
+
+    #[test]
+    fn exit_waits_for_the_last_rows_but_not_forever() {
+        let dir = std::env::temp_dir().join(format!("crf-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut e = Exporter {
+            spool: dir.clone(),
+            functions: false,
+            limit: 1 << 20,
+            seq: 0,
+            lost: Arc::default(),
+        };
+        e.push(1, "", b"{}\n").unwrap();
+        e.finish(Duration::from_millis(60)); // the database is down
+        assert_eq!(batches(&dir).len(), 1, "kept for the next start");
+        let sent = batches(&dir).remove(0);
+        let shipping = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            fs::remove_file(sent).unwrap();
+        });
+        let start = Instant::now();
+        e.finish(Duration::from_secs(30));
+        assert!(batches(&dir).is_empty() && start.elapsed() < Duration::from_secs(10));
+        shipping.join().unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

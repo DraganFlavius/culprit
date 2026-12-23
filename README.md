@@ -72,7 +72,7 @@ It needs neither privileged mode nor `CAP_SYS_ADMIN`. [SECURITY.md](SECURITY.md)
 ## Known limits
 
 - Tested on x86_64 with stock Ubuntu kernels 5.15 and 6.8, and on WSL2 6.18. Needs 5.15 or later with BTF and cgroup v2. On ARM the kernel has the probes it uses only since 6.0, and nothing is tested there yet.
-- Overhead was measured on one laptop (8 threads, virtualised). Normal load costs 0.5% to 1.1% of a 2-vCPU node. A CPU-bound neighbour shows no measurable slowdown. A flood of 350,000 sends of 1 KiB per second loses about 13% to 23%, with a wide spread between runs. `e2e/workloads/overhead.sh` measures it on your own host.
+- Overhead was measured on one laptop (8 threads, virtualised). Normal load costs 0.1% to 1.1% of a 2-vCPU node, depending on the run. A CPU-bound neighbour shows no measurable slowdown. A flood of 350,000 to 570,000 sends of 1 KiB per second loses about 13% to 24%, with a wide spread between runs. `e2e/workloads/overhead.sh` measures it on your own host.
 - CPU stands for the whole price of a node; memory is not priced separately, so memory-heavy workloads look too cheap.
 - Functions need symbols and frame pointers. Stripped binaries, including most released Go ones, show as `[unresolved]`; so do Python, Java and Node for now. Their cost per workload is still exact.
 - A socket's last bytes, up to 64 KiB, are reported when it next moves data or closes. They are late, not lost.
