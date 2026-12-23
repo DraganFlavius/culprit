@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Loads the eBPF object, attaches probes and drains its maps without a race.
 
 use std::{collections::HashMap as Map, net::IpAddr, path::Path, time::Duration};
@@ -12,7 +13,7 @@ use aya::{
         fentry::FEntryLinkId,
         fexit::FExitLinkId,
         perf_event::{PerfEventConfig, PerfEventScope, SamplePolicy, SoftwareEvent},
-        FEntry, FExit, KProbe, PerfEvent, TracePoint,
+        FEntry, FExit, KProbe, PerfEvent, ProgramError, TracePoint,
     },
     util::online_cpus,
     Btf, Ebpf, EbpfLoader, Pod,
@@ -236,6 +237,7 @@ impl Probes {
         }
         for (n, func, required) in [
             ("cr_tcp_tx", "tcp_sendmsg", true),
+            ("cr_tcp_page", "tcp_sendpage", false), // sendfile() before Linux 6.5
             ("cr_udp_tx", "udp_sendmsg", true),
             ("cr_udp6_tx", "udpv6_sendmsg", false), // IPv6 may be a module or absent
         ] {
@@ -243,7 +245,7 @@ impl Probes {
             if p.fd().is_err() {
                 match p.load(func, &self.btf) {
                     Ok(()) => {}
-                    Err(_) if !required => continue,
+                    Err(ProgramError::Btf(_)) if !required => continue, // no such function
                     Err(e) => return Err(e).with_context(|| format!("load {n}")),
                 }
             }

@@ -1,6 +1,20 @@
 # Security
 
-Report a vulnerability privately to the repository owner. Do not open an issue with details.
+## Report a vulnerability
+
+Use [private vulnerability reporting](https://github.com/DraganFlavius/culprit/security/advisories/new). Please do not open a public issue. This is a one-person project: expect a first answer within days, not hours. Fixes go to the latest release only.
+
+## Verify a release
+
+Images and the chart are signed in GitHub Actions with a short-lived certificate, so there is no key to leak. Check that they were built from this repository:
+
+```sh
+cosign verify ghcr.io/draganflavius/culprit:VERSION \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity https://github.com/DraganFlavius/culprit/.github/workflows/release.yml@refs/tags/vVERSION
+```
+
+`SHA256SUMS`, attached to each release, covers the binary and the chart. The image carries an SBOM and build provenance.
 
 ## What the agent can do on a node
 

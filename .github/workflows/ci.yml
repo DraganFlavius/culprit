@@ -1,18 +1,18 @@
-# Runs on pull requests, weekly and on demand. Merges to main are not tested a
-# second time: private repositories pay for runner minutes.
 name: CI
 on:
   pull_request:
-  workflow_dispatch:
+  push:
+    branches: [main]
   schedule:
-    - cron: "17 3 * * 1"
+    - cron: "17 3 * * 1" # new advisories, new kernels on the runners
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -26,61 +26,46 @@ jobs:
         with: { persist-credentials: false }
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang libbpf-dev
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
-      - run: shellcheck -S error e2e/vm/run.sh e2e/vm/scenario.sh e2e/k8s/run.sh e2e/k8s/node.sh e2e/workloads/overhead.sh
-      - name: Helm chart
+      - name: One compiler version everywhere
         run: |
-          helm lint --strict deploy/helm/culprit --set-file config=config/prices.example.toml
-          helm template t deploy/helm/culprit --set-file config=config/prices.example.toml --set clickhouse.secretName=ch > /dev/null
-          if helm template t deploy/helm/culprit > /dev/null 2>&1; then echo "chart must refuse to install without prices"; exit 1; fi
+          want=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          grep -q "^FROM rust:$want-" Dockerfile || { echo "Dockerfile does not use Rust $want"; exit 1; }
+      - run: make check
       - name: Dependencies (advisories, licences, sources)
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
 
-  end-to-end:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    env:
-      WORK: ${{ github.workspace }}/target/culprit-vm
-      KUBERNETES: v1.33.13
+  # The probes must load and measure on the runner's own, newer kernel too.
+  runner-kernel:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang libbpf-dev qemu-system-x86 busybox-static cpio zstd \
-            iproute2 iptables etcd-server containernetworking-plugins kmod e2fsprogs
-          sudo chmod 666 /dev/kvm
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang libbpf-dev
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Stock Ubuntu 6.8 kernel in a VM
-        run: e2e/vm/run.sh
-      - name: Overhead on this runner
+      - run: make check-kernel
+      - run: cargo test --workspace --locked
+      - run: make build
+      - name: Measure this machine for 10 seconds
         run: |
-          export PATH="$PWD/target/release:$WORK:$PATH"
-          { echo "### Overhead, $(uname -r), $(nproc) vCPU"; echo '```'
-            sudo env "PATH=$PATH" PRICES=config/prices.example.toml sh e2e/workloads/overhead.sh
-            echo "with 20 s for the governor to react:"
-            sudo env "PATH=$PATH" PRICES=config/prices.example.toml WARM=20 sh e2e/workloads/overhead.sh
-            echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Container image
-        run: docker build -t culprit:e2e . && docker save culprit:e2e -o "$WORK/agent-image.tar"
-      - name: Kubernetes binaries
+          sudo target/release/culprit report --prices config/prices.example.toml --seconds 10 --out out
+          python3 -c 'import json; r = json.load(open("out/report.json")); assert r["workloads"] and any(f["cores"] > 0 for w in r["workloads"] for f in w["functions"]), r'
+
+  end-to-end:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Linux 5.15 and 6.8, a Kubernetes node, the overhead
+        run: make e2e
+      - name: Overhead summary
         run: |
-          mkdir -p "$WORK/k8sbin" && cd "$WORK/k8sbin"
-          for b in kube-apiserver kube-controller-manager kube-scheduler kube-proxy kubelet kubectl; do
-            curl -fsSLO "https://dl.k8s.io/$KUBERNETES/bin/linux/amd64/$b"
-            echo "$(curl -fsSL "https://dl.k8s.io/$KUBERNETES/bin/linux/amd64/$b.sha256")  $b" | sha256sum -c
-          done
-          chmod +x ./*
-      - name: Kubernetes node, installed from the image and the chart
-        run: K8SBIN="$WORK/k8sbin" AGENT_IMAGE="$WORK/agent-image.tar" e2e/k8s/run.sh
+          { echo "### Overhead on this runner"; sed 's/^/    /' target/e2e/overhead.txt; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
-        with:
-          name: end-to-end
-          retention-days: 14
-          path: |
-            ${{ env.WORK }}/*console.log
-            ${{ env.WORK }}/result/out
-            ${{ env.WORK }}/k8s-result/out
+        with: { name: end-to-end, path: target/e2e, retention-days: 14 }

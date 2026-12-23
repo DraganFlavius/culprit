@@ -1,0 +1,16 @@
+name: Bug
+description: Something is wrong or missing
+body:
+  - type: textarea
+    attributes: { label: What happened, and what did you expect? }
+    validations: { required: true }
+  - type: textarea
+    attributes:
+      label: Where
+      description: "Output of `uname -r`, distribution, CPU architecture, Kubernetes version if any, `culprit --version`"
+    validations: { required: true }
+  - type: textarea
+    attributes:
+      label: Report or log
+      description: "The last lines of `culprit report`. Remove names and addresses you do not want to publish."
+      render: text

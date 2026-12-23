@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Names and zones from the Kubernetes API. Two small list calls, both answered
 //! from the API server's cache, and only pods of this node. If the API is down the
 //! agent keeps measuring and shows pod UIDs until it is back.

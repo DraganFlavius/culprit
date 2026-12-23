@@ -1,6 +1,6 @@
 # culprit
 
-One eBPF agent per node that answers one question for every workload: **why does it cost this much, and is the reason code, traffic or an attacker?**
+One eBPF agent per Kubernetes node that names the culprit behind a cloud cost change: **code, traffic or an attacker.**
 
 ```
 shop/checkout/api     code_regression      checkout::auth_worker::verify_token at checkout.rs:28 explains all of the $21.53/month increase
@@ -10,11 +10,13 @@ shop/web/web          suspicious_process   /tmp/.kworker-upd (pid 2235) costs $1
 
 That is output from the tests in this repository, at the example prices.
 
-Pre-release. Read-only: it observes and never blocks.
+Profilers, cost tools and runtime security usually run as three agents that disagree about what a workload is. culprit measures CPU, network and suspicious behaviour once, per container and per function, and puts them on the same line in dollars. Nothing leaves your infrastructure.
 
-## Run
+> **Pre-release.** Read-only: it observes and never blocks. Read [what it cannot do yet](#known-limits) before relying on it.
 
-On one machine, as root. Building needs `clang` and `libbpf-dev`.
+## Try it
+
+On one Linux machine, as root. Building needs Rust, `clang` and `libbpf-dev`.
 
 ```sh
 cargo build --release
@@ -24,68 +26,52 @@ sudo target/release/culprit report --prices prices.toml --seconds 60 --out befor
 sudo target/release/culprit report --prices prices.toml --seconds 60 --baseline before/report.json --out after
 ```
 
-`report` looks once and writes `report.json` and `report.html`. `daemon` repeats every window, learns each workload's normal, prints changes as JSON lines and can export to ClickHouse (`deploy/clickhouse.sql`).
+`report` looks once and writes `report.json` and `report.html`. `daemon` repeats every window, learns each workload's normal, prints changes as JSON lines and can export to your own ClickHouse.
 
-On Kubernetes, with an image from the `Dockerfile` pushed to your registry:
+On Kubernetes, with the image built from the `Dockerfile` and pushed to your registry:
 
 ```sh
 helm install culprit deploy/helm/culprit -n culprit --create-namespace \
   --set image.repository=registry.example.com/culprit --set-file config=prices.toml
 ```
 
-It needs neither privileged mode nor `CAP_SYS_ADMIN`. [SECURITY.md](SECURITY.md) lists what it can access and what it records.
+It needs neither privileged mode nor `CAP_SYS_ADMIN`, and refuses to start without your prices. [SECURITY.md](SECURITY.md) lists what it can access and what it records.
 
-## Layout
-
-| Path | What |
-|---|---|
-| `common/` | The kernel/user-space contract. Rust structs and the C header come from one definition; hidden padding does not compile. |
-| `ebpf/` | Probes, in C: reading kernel structs portably needs CO-RE, which stable rustc cannot emit. |
-| `agent/` | Loader, collector, prices, verdicts, reports, Kubernetes names, export. |
-| `deploy/` | Helm chart and ClickHouse schema. |
-| `e2e/vm/` | End-to-end test on a stock Ubuntu 24.04 kernel in QEMU, with assertions. |
-| `e2e/k8s/` | The same on a real Kubernetes node, installed from the image and the chart. |
-
-## How the numbers are made
+## How far to trust the numbers
 
 | Number | Source | Accuracy |
 |---|---|---|
-| CPU per workload | cgroup v2 `cpu.stat` | exact |
-| CPU per function | 49 Hz samples split the exact total | sampled, error shown |
-| TCP bytes per workload and zone | return value of `tcp_sendmsg`, argument of `tcp_cleanup_rbuf` | exact at socket level |
-| Zone of a Kubernetes Service | the backend NAT chose, caught in `nf_nat_setup_info` | exact |
-| Function and peer behind the bytes | one stack per 64 KiB | sampled |
-| Risk score | sum of named signals; 60 raises the alarm | explainable rules |
+| CPU per workload | cgroup v2 accounting | exact |
+| TCP bytes per workload and zone | what the kernel accepted, per socket | exact at socket level |
+| Zone of a Kubernetes Service | the pod that NAT chose, not the virtual address | exact |
+| CPU and network per function | samples split the exact totals | sampled, error shown |
+| Share of idle capacity | the node's price over the cores in use | exact split of the price you entered |
+| Risk score | sum of named signals, each shown | explainable rules |
 
-**No clear() race.** Every aggregate key carries an epoch. The daemon flips the epoch, waits, then reads and deletes keys no probe writes any more.
-
-**Services.** An application connects to a virtual address; the zone, and the price, belong to the pod behind it. The agent sees the translation when the first packet picks a backend, and imports connections that were open before it started. A private address it cannot place is listed as `unknown-zone` and never priced.
-
-**Alarms.** A cost change must last three windows in a row, so a rollout or a cron job alarms nobody. An attack is reported at once.
-
-**Budget.** The agent times its own probes and sheds detail when it exceeds `budget_percent`: fewer stacks, then estimated network, then no network. CPU and security stay on. Every report states the measured overhead, the level, and what was lost. Estimated traffic never raises a cost alarm.
+Every report also states what the agent itself cost and what it lost. More in [docs/pricing.md](docs/pricing.md), [docs/architecture.md](docs/architecture.md) and [docs/overhead.md](docs/overhead.md).
 
 ## Known limits
 
-- Tested on x86_64, Linux 6.8 only. Needs BTF, cgroup v2 and `bpf_task_pt_regs` (5.15+).
-- Overhead on real hardware is not measured yet; all tests so far ran under CPU emulation. There, normal load stays under 1% of the node, while a flood of 1 KiB sends loses about 24% throughput with exact counting and about 10% once the governor reacts. `e2e/workloads/overhead.sh` measures it on a real host.
+- Tested on x86_64 with stock Ubuntu kernels 5.15 and 6.8, and on WSL2 6.18. Needs 5.15 or later with BTF and cgroup v2. On ARM the kernel has the probes it uses only since 6.0, and nothing is tested there yet.
 - Functions need symbols and frame pointers. Stripped binaries, including most released Go ones, show as `[unresolved]`; so do Python, Java and Node for now. Their cost per workload is still exact.
-- A socket's last bytes, up to 64 KiB, are reported when it next moves data or closes. They are late, not lost.
-- Bytes exclude TCP/IP headers and retransmits. Received UDP is not counted.
+- CPU stands for the whole price of a node; memory is not priced separately, so memory-heavy workloads look too cheap.
+- NAT gateways, load balancers and the import of cloud invoices are not modelled.
+- Bytes exclude TCP/IP headers and retransmits. Received UDP is not counted. A socket's last bytes, up to 64 KiB, are reported when it next moves data or closes: late, not lost.
 - Service resolution follows kernel NAT (kube-proxy iptables and nftables). IPVS is picked up from the connection table with a delay; Cilium's own load balancing is untested.
-- NAT gateways, load balancers and AWS CUR import are not modelled. Memory cost is not split out.
 - Zones are learned when the agent starts; nodes added later need a restart, or their CIDR in the price sheet.
 - Export goes to ClickHouse only; no Kafka or S3 yet.
 - The baseline is an average of the learning period, so a strong daily rhythm can look like a regression. Learn over a full day where that matters.
 - Sensitive files are matched by absolute path, so a relative path or symlink evades that one signal.
 - An idle core still costs money: a cheaper function lowers the bill only when requests or node count go down.
 
-## Develop
+## Open core
 
-```sh
-cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings
-e2e/vm/run.sh                                   # packages it needs are listed in the script
-K8SBIN=/path/to/kubernetes/bin e2e/k8s/run.sh   # after the VM test
-```
+Everything in this repository is open source and complete on its own: the probes, the agent, the baseline and the verdicts, reports, the ClickHouse export and the Helm chart. **What is open here stays open.** The agent has no licence key, no telemetry and no feature that asks for a paid product.
 
-CI runs all of it on every pull request, with KVM.
+Commercial additions, if any, will be separate products that read the exported data: many clusters in one place, reconciliation with cloud invoices, audit reports.
+
+## Contribute
+
+[CONTRIBUTING.md](CONTRIBUTING.md) shows how to build and test. Report vulnerabilities [privately](SECURITY.md).
+
+Licensed under [Apache-2.0](LICENSE). The eBPF programs are `GPL-2.0-only OR BSD-2-Clause`, at your choice, because the kernel requires a GPL-compatible licence for them.

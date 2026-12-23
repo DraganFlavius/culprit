@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Money and risk. Pure functions over collected facts: no kernel, no I/O.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -5,13 +6,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    collect::{Hits, Process, Workload},
+    collect::{Hits, Process, Workload, POD_RUNTIME},
     config::{Config, UNKNOWN},
     governor::{Level, Overhead},
 };
 
 const GB: f64 = 1024.0 * 1024.0 * 1024.0;
 pub const HOURS_PER_MONTH: f64 = 730.0;
+/// CPU or traffic too small for a single sample.
+pub const NOT_SAMPLED: &str = "[not sampled]";
 /// Below this a relative change is noise, not news.
 const MIN_DELTA_USD_MONTH: f64 = 0.50;
 const REGRESSION: f64 = 0.40;
@@ -35,6 +38,18 @@ pub struct FunctionCost {
     /// 95% sampling error, as a fraction of the value.
     pub error: f64,
     pub baseline_usd_month: Option<f64>,
+    /// Network dollars of the traffic this function sent or received, and the
+    /// error of that split. `usd_month` above is CPU alone.
+    #[serde(default)]
+    pub net_usd_month: f64,
+    #[serde(default)]
+    pub net_error: f64,
+}
+
+impl FunctionCost {
+    pub fn total(&self) -> f64 {
+        self.usd_month + self.net_usd_month
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -106,6 +121,10 @@ pub struct Report {
     #[serde(default)]
     pub unix_time: u64,
     pub node: String,
+    #[serde(default)]
+    pub cluster: String,
+    #[serde(default)]
+    pub zone: String,
     pub node_usd_month: f64,
     pub vcpus: usize,
     pub seconds: f64,
@@ -114,6 +133,9 @@ pub struct Report {
     pub idle_usd_month: f64,
     pub agent_cores: f64,
     pub agent_usd_month: f64,
+    /// Workloads too small to list, together.
+    #[serde(default)]
+    pub small_cores: f64,
     pub net_usd_month: f64,
     #[serde(default)]
     pub quality: Quality,
@@ -165,6 +187,8 @@ pub fn analyze(cfg: &Config, win: &Window, workloads: &[Workload], known: &Known
     Report {
         unix_time: win.unix_time,
         node: cfg.node.label.clone(),
+        cluster: cfg.node.cluster.clone(),
+        zone: cfg.node.zone.clone(),
         node_usd_month: cfg.node.hourly_usd * HOURS_PER_MONTH,
         vcpus: win.vcpus,
         seconds: win.seconds,
@@ -173,6 +197,7 @@ pub fn analyze(cfg: &Config, win: &Window, workloads: &[Workload], known: &Known
         idle_usd_month: idle * core_month,
         agent_cores,
         agent_usd_month: agent_cores * core_month,
+        small_cores: (used - agent_cores - out.iter().map(|w| w.cores).sum::<f64>()).max(0.0),
         net_usd_month: out.iter().map(|w| w.net_usd_month).sum(),
         quality,
         workloads: out,
@@ -235,10 +260,16 @@ fn one(
                         .find(|x| x.name == name)
                         .map_or(0.0, |x| x.usd_month)
                 }),
+                net_usd_month: 0.0,
+                net_error: 0.0,
             }
         })
         .collect();
-    functions.sort_by(|a, b| b.usd_month.total_cmp(&a.usd_month));
+
+    if samples == 0 && cpu_usd > 0.0 {
+        let f = unsampled(&mut functions, NOT_SAMPLED, base.is_some());
+        (f.cores, f.usd_month, f.error) = (cores, cpu_usd, 1.0);
+    }
 
     let scale = HOURS_PER_MONTH * 3600.0 / win.seconds / GB;
     let mut traffic: Vec<TrafficCost> = w
@@ -258,6 +289,8 @@ fn one(
         .collect();
     traffic.sort_by(|a, b| b.usd_month.total_cmp(&a.usd_month));
     let net_usd: f64 = traffic.iter().map(|t| t.usd_month).sum();
+    split_network(cfg, w, scale, net_usd, base, &mut functions);
+    functions.sort_by(|a, b| b.total().total_cmp(&a.total()));
 
     let mut risks: Vec<ProcessRisk> = w
         .processes
@@ -287,7 +320,7 @@ fn one(
 
     let total = cpu_usd + net_usd;
     let traffic_exact = win.quality.overhead.level < Level::EstimatedNetwork;
-    let (verdict, explanation) = verdict(
+    let (mut verdict, mut explanation) = verdict(
         &Totals {
             cpu: cpu_usd,
             net: net_usd,
@@ -298,6 +331,13 @@ fn one(
         &risks,
         base,
     );
+    // The runtime's helpers get busy in every rollout. That is not the team's
+    // code, so only an attack counts there.
+    let cost = matches!(verdict, Verdict::CodeRegression | Verdict::CostlyTraffic);
+    if cost && w.name.ends_with(POD_RUNTIME) {
+        verdict = Verdict::Normal;
+        explanation = format!("container runtime at work: {explanation}");
+    }
 
     let known_exes = w
         .processes
@@ -333,7 +373,65 @@ fn one(
 }
 
 /// The heaviest entry of one class. Ties break by value so reports are stable.
-fn top<T: Ord>(m: &HashMap<(u16, T), u64>, class: u16) -> Option<&T> {
+/// The line of a function, added at zero cost when no CPU sample hit it.
+fn unsampled<'a>(all: &'a mut Vec<FunctionCost>, name: &str, known: bool) -> &'a mut FunctionCost {
+    let i = all.iter().position(|f| f.name == name).unwrap_or(all.len());
+    if i == all.len() {
+        all.push(FunctionCost {
+            name: name.into(),
+            location: None,
+            cores: 0.0,
+            usd_month: 0.0,
+            error: 0.0,
+            baseline_usd_month: known.then_some(0.0),
+            net_usd_month: 0.0,
+            net_error: 0.0,
+        });
+    }
+    &mut all[i]
+}
+
+/// Splits each class's exact dollars by the bytes sampled per function. Traffic no
+/// sample covered keeps its own line, so functions add up to their container.
+fn split_network(
+    cfg: &Config,
+    w: &Workload,
+    scale: f64,
+    total: f64,
+    base: Option<&WorkloadReport>,
+    functions: &mut Vec<FunctionCost>,
+) {
+    if total <= 0.0 {
+        return;
+    }
+    let mut split: BTreeMap<&str, (f64, u64)> = BTreeMap::new();
+    for (id, (tx, rx)) in &w.traffic {
+        let Some(c) = cfg.classes().get(usize::from(*id)) else {
+            continue;
+        };
+        let usd = (*tx as f64 * c.tx_usd_per_gb + *rx as f64 * c.rx_usd_per_gb) * scale;
+        let of_class = || w.traffic_by_function.iter().filter(|((k, _), _)| k == id);
+        let bytes: u64 = of_class().map(|(_, h)| h.weight).sum();
+        if bytes == 0 {
+            split.entry(NOT_SAMPLED).or_default().0 += usd;
+        }
+        for ((_, f), h) in of_class().filter(|_| bytes > 0) {
+            let e = split.entry(f.name.as_str()).or_default();
+            e.0 += usd * h.weight as f64 / bytes as f64;
+            e.1 += h.seen;
+        }
+    }
+    for (name, (usd, seen)) in split.into_iter().filter(|(_, (usd, _))| *usd > 0.0) {
+        let f = unsampled(functions, name, base.is_some());
+        f.net_usd_month = usd;
+        f.net_error = match seen {
+            0 => 1.0,
+            n => 1.96 * ((1.0 - usd / total).max(0.0) / n as f64).sqrt(),
+        };
+    }
+}
+
+fn top<T: Ord, N: Ord>(m: &HashMap<(u16, T), N>, class: u16) -> Option<&T> {
     m.iter()
         .filter(|((c, _), _)| *c == class)
         .max_by(|((_, a), n), ((_, b), k)| n.cmp(k).then(b.cmp(a)))
@@ -619,6 +717,14 @@ mod tests {
     }
 
     #[test]
+    fn cpu_too_small_to_sample_is_still_listed() {
+        let r = run(workload(1.0, &[]), None);
+        let w = &r.workloads[0];
+        assert_eq!(w.functions[0].name, NOT_SAMPLED);
+        assert_eq!(w.functions[0].usd_month, w.cpu_usd_month);
+    }
+
+    #[test]
     fn code_regression_names_the_function() {
         let base = run(workload(10.0, &[("verify", 10), ("other", 40)]), None);
         let r = run(
@@ -631,12 +737,57 @@ mod tests {
     }
 
     #[test]
+    fn container_runtime_is_never_a_regression_but_can_be_attacked() {
+        let named = |mut w: Workload| {
+            w.name = "shop/checkout/(pod)".into();
+            w
+        };
+        let base = run(named(workload(1.0, &[("init", 5)])), None);
+        let busy = run(named(workload(40.0, &[("init", 200)])), Some(&base));
+        assert_eq!(busy.workloads[0].verdict, Verdict::Normal);
+        assert!(busy.workloads[0].explanation.contains("init explains"));
+        let mut w = named(workload(40.0, &[("init", 200)]));
+        w.processes.get_mut(&7).unwrap().exe = "/memfd:x (deleted)".into();
+        w.processes.get_mut(&7).unwrap().bpf_loads = 1;
+        let hit = run(w, Some(&base));
+        assert_eq!(hit.workloads[0].verdict, Verdict::SuspiciousProcess);
+    }
+
+    #[test]
     fn traffic_growth_is_not_blamed_on_code() {
         let base = run(workload(10.0, &[("a", 50)]), None);
         let mut w = workload(10.0, &[("a", 50)]);
         w.traffic.insert(1, (50 * 1024 * 1024 * 1024, 0));
         let r = run(w, Some(&base));
         assert_eq!(r.workloads[0].verdict, Verdict::CostlyTraffic);
+    }
+
+    #[test]
+    fn network_dollars_split_by_function_and_add_up() {
+        let mut w = workload(10.0, &[("encode", 50)]);
+        w.traffic.insert(1, (3 << 30, 0));
+        w.traffic.insert(0, (1 << 10, 0)); // another class, too little for a sample
+        for (name, seen) in [("export", 30), ("encode", 10)] {
+            let f = Function {
+                name: name.into(),
+                location: None,
+            };
+            let weight = seen << 16;
+            w.traffic_by_function.insert((1, f), Hits { weight, seen });
+        }
+        let r = run(w, None);
+        let w = &r.workloads[0];
+        let net = |n: &str| w.functions.iter().find(|f| f.name == n).unwrap();
+        let sum: f64 = w.functions.iter().map(|f| f.net_usd_month).sum();
+        assert!((sum - w.net_usd_month).abs() < 1e-9);
+        assert!((net("export").net_usd_month / net("encode").net_usd_month - 3.0).abs() < 1e-6);
+        assert!(net("export").net_error > 0.0 && net("export").net_error < net("encode").net_error);
+        assert_eq!(net("export").usd_month, 0.0);
+        assert!(
+            net("encode").usd_month > 0.0,
+            "CPU and network share a line"
+        );
+        assert_eq!(net(NOT_SAMPLED).net_error, 1.0);
     }
 
     #[test]

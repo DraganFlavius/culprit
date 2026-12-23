@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! One agent, one question per workload: why does it cost this much, and is the
 //! reason code, traffic, or an attacker?
 
@@ -48,6 +49,8 @@ CAP_BPF, CAP_PERFMON, CAP_NET_ADMIN, CAP_SYS_PTRACE, CAP_DAC_READ_SEARCH.";
 /// Kernel maps are drained and our own cost is checked this often.
 const TICK: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(100);
+/// Time to send the last rows on exit. Kubernetes allows 30 seconds in all.
+const EXPORT_GRACE: Duration = Duration::from_secs(10);
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -219,6 +222,7 @@ fn learn_zones(cfg: &mut Config, z: k8s::Zones) -> String {
     );
     let n = learned.len();
     cfg.learn_cidrs(learned);
+    cfg.node.zone.clone_from(&own);
     format!("zone {own}, {n} ranges learned from nodes")
 }
 
@@ -273,7 +277,7 @@ fn daemon(a: &Args, cfg: Config) -> Result<()> {
         save(&r, &a.out)?;
         if let Some(e) = &mut exporter {
             // A full disk must not stop the measuring.
-            if let Err(err) = export::rows(&r, &node).and_then(|rows| e.push(r.unix_time, &rows)) {
+            if let Err(err) = e.write(&r, &node) {
                 eprintln!("export: {err:#}");
             }
         }
@@ -291,6 +295,9 @@ fn daemon(a: &Args, cfg: Config) -> Result<()> {
                 eprintln!("baseline learned for all workloads seen so far");
             }
         }
+    }
+    if let Some(e) = &exporter {
+        e.finish(EXPORT_GRACE);
     }
     Ok(())
 }

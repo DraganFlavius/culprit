@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Address helpers. Everything is stored as 16 bytes, IPv4 in v4-mapped form.
 
 use std::net::{IpAddr, Ipv6Addr};

@@ -1,0 +1,74 @@
+# A tag vX.Y.Z builds, signs and publishes the image and the chart, and drafts a
+# release for a person to publish.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/draganflavius/culprit
+  CHARTS: ghcr.io/draganflavius/charts
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      actions: read # was this commit tested?
+      contents: write # draft the release
+      packages: write # push the image and the chart
+      id-token: write # sign with this workflow's identity
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Only tested commits with matching versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          grep -qx "version = \"$version\"" Cargo.toml
+          grep -qx "version: $version" deploy/helm/culprit/Chart.yaml
+          grep -qx "appVersion: \"$version\"" deploy/helm/culprit/Chart.yaml
+          passed=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --status success --json databaseId --jq length)
+          [ "$passed" -gt 0 ] || { echo "CI has not passed on $GITHUB_SHA"; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ github.token }}" }
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - id: image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: true
+          tags: ${{ env.IMAGE }}:${{ env.VERSION }}
+          provenance: mode=max
+          sbom: true
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Chart that points at exactly this image
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+          TOKEN: ${{ github.token }}
+        run: |
+          sed -i "s|^  repository: culprit$|  repository: $IMAGE|; s|^  digest: \"\"|  digest: \"$DIGEST\"|" deploy/helm/culprit/values.yaml
+          helm template t deploy/helm/culprit --set-file config=config/prices.example.toml | grep -F "image: \"$IMAGE@$DIGEST\""
+          helm package deploy/helm/culprit --destination dist
+          echo "$TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          helm push "dist/culprit-$VERSION.tgz" "oci://$CHARTS" 2>&1 | tee push.log
+          chart=$(sed -n 's/^Digest: //p' push.log)
+          cosign sign --yes "$IMAGE@$DIGEST" "$CHARTS/culprit@$chart"
+      - name: Binary and checksums
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          docker cp "$(docker create "$IMAGE@$DIGEST")":/culprit .
+          newest=$(objdump -T culprit | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)
+          [ "$(printf '%s\nGLIBC_2.34\n' "$newest" | sort -V | tail -1)" = GLIBC_2.34 ] || { echo "needs $newest; too new for RHEL 9"; exit 1; }
+          tar -czf "dist/culprit-$VERSION-linux-amd64.tar.gz" culprit LICENSE NOTICE LICENSES README.md config/prices.example.toml
+          cd dist && sha256sum ./*.tgz ./*.tar.gz | tee SHA256SUMS
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes dist/*

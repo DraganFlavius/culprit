@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Keeps the agent inside its CPU budget. It measures its own real cost, sheds
 //! detail in a fixed order, and every report says which level was active.
 

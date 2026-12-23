@@ -21,7 +21,7 @@ for n in iptables iptables-save iptables-restore ip6tables ip6tables-save ip6tab
 cp loads kfs/bin/loads
 mkdir -p kfs/usr/lib/x86_64-linux-gnu; cp -r /usr/lib/x86_64-linux-gnu/xtables kfs/usr/lib/x86_64-linux-gnu/
 cp -L /usr/lib/cni/{bridge,host-local,loopback,portmap} kfs/opt/cni/bin/
-for b in $(find kfs/usr kfs/sbin kfs/bin kfs/opt -type f); do ldd "$b" 2>/dev/null | grep -oE '/[^ ]+' || true; done | sort -u |
+for b in $(find kfs/usr kfs/sbin kfs/bin kfs/opt kfs/k8s -type f); do ldd "$b" 2>/dev/null | grep -oE '/[^ ]+' || true; done | sort -u |
   while read -r lib; do case $lib in *ld-linux*) cp -L "$lib" kfs/lib64/ ;; *) [ ! -f "$lib" ] || cp -L "$lib" kfs/lib/x86_64-linux-gnu/ ;; esac; done
 cp -r "kernel/lib/modules/$kver" kfs/lib/modules/; depmod -b kfs "$kver"
 # Images: pause, the demo shop and the agent itself.
@@ -36,7 +36,7 @@ cp "$here/shop.yaml" kfs/k8s/; cp "$here/node.sh" kfs/init; chmod +x kfs/init
 sed -e 's/^cidrs = \["10.0.*/cidrs = []/; s/^window_seconds.*/window_seconds = 30/; s/^learn_windows.*/learn_windows = 2/; s/^budget_percent.*/budget_percent = 15.0/' "$app/config/prices.example.toml" > prices.toml
 # node-b is only an object, so keep the DaemonSet off it.
 helm template culprit "$app/deploy/helm/culprit" --namespace culprit --set-file config=prices.toml \
-  --set image.tag=e2e --set 'nodeSelector.kubernetes\.io/hostname=node-a' > kfs/k8s/culprit.yaml
+  --set image.repository=culprit --set image.tag=e2e --set 'nodeSelector.kubernetes\.io/hostname=node-a' > kfs/k8s/culprit.yaml
 ( cd kfs/etc/k8s/pki
   openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.crt -subj /CN=kubernetes -days 30
   sign() { openssl req -newkey rsa:2048 -nodes -keyout "$1.key" -subj "$2" -out "$1.csr"; openssl x509 -req -in "$1.csr" -CA ca.crt -CAkey ca.key -CAcreateserial -days 30 -out "$1.crt" -extfile <(printf '%s' "$3"); }

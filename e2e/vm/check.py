@@ -49,11 +49,14 @@ why = " ".join(x for k in sig["risks"] for x in k["reasons"])
 check("metadata query and eBPF load are seen", "metadata" in why and "eBPF" in why)
 
 # 2. Money: bytes must match to the last one.
-for phase, key in (("exact-blocking", "reports"), ("exact-fast", "nb-writer"), ("exact-slow", "nb-writer"),
+for phase, key in (("exact-blocking", "reports"), ("exact-fast", "nb-writer"), ("exact-slow", "nb-writer"), ("exact-sendfile", "sendfile"),
                    ("exact-udp", "udp"), ("service-new", "reports"), ("service-udp", "udp"), ("unknown-zone", "reports")):
     sent = number(truth(phase, key), "sent")
     got = sum(t["tx_bytes"] for t in traffic(phase).values())
     check(f"{phase}: bytes are exact", got == sent, f"{got} of {sent:.0f}")
+fs = workload(report("exact-blocking"), "shop/reports-worker")
+by = {f["name"]: f["net_usd_month"] for f in fs["functions"] if f["net_usd_month"] > 0}
+check("network dollars name the sending function", max(by, key=by.get) == "export_batch" and abs(sum(by.values()) - fs["net_usd_month"]) < 1e-6, str(by))
 x = workload(report("exact-blocking"), "shop/checkout-api")
 f = next(f for f in x["functions"] if "verify_token" in f["name"])
 share, real = f["usd_month"] / x["cpu_usd_month"], number(truth("exact-blocking", "checkout"), "verify_token_share")
@@ -87,10 +90,20 @@ events = [json.loads(l) for l in (out / "daemon.log").read_text().splitlines()]
 check("daemon stops cleanly", "### daemon exit 0" in log)
 check("daemon reports exactly one change: the attack", [(e["workload"], e["to"]) for e in events] == [("shop/web-frontend", "suspicious_process")], str([(e["workload"], e["to"]) for e in events]))
 batches = sorted((out / "rows").glob("*.jsonl"))
-rows = [json.loads(l) for b in batches for l in b.read_text().splitlines()]
+load = lambda some: [json.loads(l) for b in some for l in b.read_text().splitlines()]
+rows = load(b for b in batches if not b.stem.endswith(".functions"))
+funcs = load(b for b in batches if b.stem.endswith(".functions"))
 head = (out / "http-head.txt").read_text()
 windows = len({r["time"] for r in rows})
 check("export survived the outage", int(re.search(r"refused=(\d+)", head)[1]) > 0 and windows >= 5, f"{windows} windows, {len(rows)} rows")
+hourly = float(re.search(r"^hourly_usd = ([\d.]+)", (pathlib.Path(__file__).parents[2] / "config/prices.example.toml").read_text(), re.M)[1])
+total = lambda rs, *fields: sum(r[f] for r in rs for f in fields)
+bill = {t: total([r for r in rows if r["time"] == t], "cpu_usd", "idle_usd") / (next(r["seconds"] for r in rows if r["time"] == t) / 3600 * hourly) for t in {r["time"] for r in rows}}
+check("every window adds up to the price of the node", all(abs(v - 1) < 1e-6 for v in bill.values()), f"{min(bill.values()):.9f} to {max(bill.values()):.9f}")
+named = [r for r in rows if not r["workload"].startswith("(culprit)") and not r["workload"].startswith("(small")]
+for field in ("cpu_usd", "net_usd"):
+    a, b = total(named, field), total(funcs, field)
+    check(f"functions add up to their workloads: {field}", a > 0 and abs(a - b) <= 1e-6 * a, f"{a:.6f} vs {b:.6f}")
 check("spool is empty afterwards", not list((out / "daemon" / "spool").glob("*.jsonl")))
 check("password travels in a header, not the URL", "secret" not in head.splitlines()[1] and "secret" in head)
 

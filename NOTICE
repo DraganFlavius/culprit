@@ -1,0 +1,14 @@
+culprit
+Copyright 2026 Dragan Flavius
+
+Licensed under the Apache License, Version 2.0 (see LICENSE). This licence also
+covers all earlier revisions of this repository.
+
+One part has its own licence:
+
+  ebpf/   GPL-2.0-only OR BSD-2-Clause, at your choice (see LICENSES/).
+          The kernel offers the helpers these programs need only to programs
+          whose licence is compatible with the GPL.
+
+agent/src/cgroup_path.rs comes from Neuromesh
+(https://github.com/Neuromesh-Security/neuromesh), Apache License 2.0.

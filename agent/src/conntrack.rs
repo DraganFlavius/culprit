@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Reads the kernel's connection table over netlink: which open connections were
 //! translated, and to whom. Needed once at start (connection pools and HTTP/2
 //! streams live for days) and as a fallback for IPVS.

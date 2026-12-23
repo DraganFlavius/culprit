@@ -1,18 +1,25 @@
 #!/usr/bin/env bash
-# Boots a stock Ubuntu 24.04 kernel in QEMU and runs the demo end to end.
+# Boots a stock Ubuntu kernel in QEMU and runs the demo end to end.
 # Needs: qemu-system-x86, busybox-static, cpio, zstd, iproute2, iptables, gcc, rustc, python3.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); app=$(cd "$here/../.." && pwd); root=$app
 work=${WORK:-$root/target/culprit-vm}; target=${CARGO_TARGET_DIR:-$root/target}
 mkdir -p "$work"; cd "$work"
 (cd "$app/agent" && cargo build --release)
-rustc -O -g -C force-frame-pointers=yes -o checkout "$app/e2e/workloads/checkout.rs"
+(cd "$app" && rustc -O -g -C force-frame-pointers=yes -o "$work/checkout" e2e/workloads/checkout.rs) # in the project: it pins the toolchain
 gcc -O2 -g -fno-omit-frame-pointer -fno-optimize-sibling-calls -Wall -o loads "$app/e2e/workloads/loads.c"
-if ! ls kernel/boot/vmlinuz-* >/dev/null 2>&1; then
-  image=$(apt-cache depends linux-image-generic | grep -oE 'linux-image-6\.8[^ ]*' | head -1)
-  apt-get download "$image" "linux-modules-${image#linux-image-}"
-  for deb in linux-*.deb; do dpkg-deb -x "$deb" kernel; done
+# KERNEL=5.15 is the oldest supported one, from Ubuntu 22.04. Default: 6.8, from 24.04.
+case ${KERNEL:=6.8} in 5.15) suite=jammy ;; 6.8) suite=noble ;; *) echo "KERNEL must be 5.15 or 6.8"; exit 1 ;; esac
+if ! ls "kernel-$KERNEL"/boot/vmlinuz-* >/dev/null 2>&1; then
+  mkdir -p apt/lists/partial apt/cache/archives/partial
+  printf 'deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://archive.ubuntu.com/ubuntu %s main\n' $suite $suite-updates > apt/sources.list
+  from() { local tool=$1; shift; "$tool" -qq -o Dir::Etc::sourcelist="$PWD/apt/sources.list" -o Dir::Etc::sourceparts=- -o Dir::State::lists="$PWD/apt/lists" -o Dir::Cache="$PWD/apt/cache" "$@"; }
+  from apt-get update
+  image=$(from apt-cache depends linux-image-generic | grep -oE "linux-image-${KERNEL}[^ ]*" | head -1)
+  from apt-get download "$image" "linux-modules-${image#linux-image-}"
+  for deb in linux-*.deb; do dpkg-deb -x "$deb" "kernel-$KERNEL"; rm "$deb"; done
 fi
+ln -sfn "kernel-$KERNEL" kernel
 rm -rf fs; mkdir -p fs/{bin,sbin,m,usr/lib/x86_64-linux-gnu,proc,sys,dev,tmp,run,etc,lib/x86_64-linux-gnu,lib64,var/run/secrets/kubernetes.io/serviceaccount}
 cp "$(command -v busybox)" fs/bin/busybox
 for a in $(busybox --list | grep -vx -e busybox -e ip); do ln -sf busybox "fs/bin/$a"; done
@@ -22,9 +29,14 @@ cp "$target/release/culprit" checkout loads fs/bin/
 cp "$here/init" fs/init; cp "$here/scenario.sh" "$app/e2e/workloads/overhead.sh" fs/; chmod +x fs/init
 cp "$app/config/prices.example.toml" fs/prices.toml
 echo fake-demo-token > fs/var/run/secrets/kubernetes.io/serviceaccount/token
-zstd -dqf kernel/lib/modules/*/kernel/drivers/net/veth.ko.zst -o fs/veth.ko
+module() { # name destination; compressed since 24.04
+  local f; f=$(find -L kernel/lib/modules -name "$1.ko" -o -name "$1.ko.zst" | head -1)
+  case $f in "") ;; *.zst) zstd -dqf "$f" -o "$2" ;; *) cp "$f" "$2" ;; esac
+}
+module veth fs/veth.ko
+module virtio_blk fs/virtio_blk.ko # built in since 24.04
 for m in libcrc32c nf_defrag_ipv4 nf_defrag_ipv6 nf_conntrack nf_nat x_tables ip_tables iptable_nat xt_nat xt_tcpudp nfnetlink nf_conntrack_netlink; do
-  f=$(find -L kernel/lib/modules -name "$m.ko.zst"); [ -z "$f" ] || zstd -dqf "$f" -o "fs/m/$m.ko"
+  module "$m" "fs/m/$m.ko"
 done
 for b in fs/bin/culprit fs/bin/checkout fs/bin/loads fs/sbin/ip fs/sbin/iptables-legacy fs/usr/lib/x86_64-linux-gnu/xtables/*.so; do ldd "$b" 2>/dev/null | grep -oE '/[^ ]+'; done | sort -u |
   while read -r lib; do case $lib in *ld-linux*) cp -L "$lib" fs/lib64/ ;; *) cp -L "$lib" fs/lib/x86_64-linux-gnu/ ;; esac; done

@@ -591,6 +591,17 @@ int BPF_PROG(cr_tcp_tx, struct sock___cr *sk, void *msg, __u64 size, int ret)
 	return clock_out(t);
 }
 
+// sendfile() and splice() before Linux 6.5. Later they pass through tcp_sendmsg.
+SEC("fexit/tcp_sendpage")
+int BPF_PROG(cr_tcp_page, struct sock___cr *sk, void *page, int offset, __u64 size, int flags, int ret)
+{
+	__u64 t = clock_in();
+
+	if (ret > 0)
+		tcp_bytes(ctx, sk, ret, 0);
+	return clock_out(t);
+}
+
 SEC("fentry/tcp_cleanup_rbuf")
 int BPF_PROG(cr_tcp_rx, struct sock___cr *sk, int copied)
 {

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // Demo workloads: resizer (steady CPU), reports (paced TCP sender), frontend
 // (nearly idle), sink (peer) and a HARMLESS miner stand-in: it hashes a counter,
 // opens one TCP connection inside the test VM and reads a fake token. No payload.
@@ -10,6 +11,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <netinet/tcp.h>
+#include <sys/mman.h>
+#include <sys/sendfile.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -103,6 +108,63 @@ static void nb_writer(double secs, const char *ip, int port)
 	printf("truth nb-writer sent=%lu\n", sent);
 }
 
+// A web server's way of sending a file. Linux before 6.5 has a separate path for it.
+static void send_file(int secs, const char *ip)
+{
+	char path[] = "/tmp/fileXXXXXX", block[65536] = { 1 }; int f = mkstemp(path), s = dial(ip, 9000); uint64_t sent = 0;
+	for (int i = 0; i < 16; i++) if (write(f, block, sizeof block) != sizeof block) exit(1);
+	unlink(path);
+	for (double start = now(CLOCK_MONOTONIC); now(CLOCK_MONOTONIC) - start < secs; usleep(50000)) {
+		off_t at = 0; ssize_t n;
+		while (at < 1 << 20 && (n = sendfile(s, f, &at, (1 << 20) - at)) > 0) sent += n;
+	}
+	printf("truth sendfile sent=%lu\n", sent);
+}
+
+static int all(int s, char *b, size_t n, int out)
+{
+	for (size_t at = 0; at < n;) { ssize_t r = out ? send(s, b + at, n - at, 0) : recv(s, b + at, n - at, 0); if (r <= 0) return 0; at += r; }
+	return 1;
+}
+
+// A small service: 1 KiB in, 4 KiB out, one process per connection.
+static void rpc_server(int port)
+{
+	struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port) }; static char b[4096]; int one = 1;
+	int l = socket(AF_INET, SOCK_STREAM, 0); setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &one, 4); signal(SIGCHLD, SIG_IGN);
+	if (bind(l, (void *)&a, sizeof a) || listen(l, 64)) exit(2);
+	for (;;) {
+		int s = accept(l, 0, 0);
+		if (!fork()) { setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, 4); while (all(s, b, 1024, 0) && all(s, b, 4096, 1)) {} exit(0); }
+		close(s);
+	}
+}
+
+static int by_value(const void *a, const void *b) { double x = *(double *)a, y = *(double *)b; return (x > y) - (x < y); }
+
+// Four clients share a fixed request rate. Prints median and 99th percentile in
+// microseconds. A request that starts late counts the delay, as a user would.
+static void rpc_bench(double secs, const char *ip, double rate)
+{
+	enum { CLIENTS = 4 }; size_t each = secs * rate / CLIENTS, n = each * CLIENTS; int one = 1; static char b[4096];
+	double *took = mmap(0, n * sizeof *took, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	for (int c = 0; c < CLIENTS; c++) if (!fork()) {
+		int s = dial(ip, 9002); setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, 4);
+		double due = now(CLOCK_MONOTONIC) + 0.05 + c / rate;
+		for (size_t i = 0; i < each; i++, due += CLIENTS / rate) {
+			double left = due - now(CLOCK_MONOTONIC); if (left > 0) usleep(left * 1e6);
+			double start = now(CLOCK_MONOTONIC);
+			if (!all(s, b, 1024, 1) || !all(s, b, 4096, 0)) exit(1);
+			took[c * each + i] = now(CLOCK_MONOTONIC) - (start - due > 0.001 ? due : start);
+		}
+		exit(0);
+	}
+	int bad = 0, st; while (wait(&st) > 0) bad |= st;
+	if (bad) exit(1);
+	qsort(took, n, sizeof *took, by_value);
+	printf("%.1f %.1f\n", took[n / 2] * 1e6, took[n * 99 / 100] * 1e6);
+}
+
 static void slow_sink(int port)
 {
 	struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port) }; static char b[65536]; int one = 1;
@@ -187,6 +249,9 @@ int main(int c, char **v)
 	else if (!strcmp(role, "slow-sink")) slow_sink(9001);
 	else if (!strcmp(role, "nb-writer")) nb_writer(secs, v[3], atoi(v[4]));
 	else if (!strcmp(role, "udp")) udp(v[3], 9000);
+	else if (!strcmp(role, "sendfile")) send_file(secs, v[3]);
+	else if (!strcmp(role, "rpc-server")) rpc_server(9002);
+	else if (!strcmp(role, "rpc-bench")) rpc_bench(secs, v[3], atof(v[4]));
 	else if (!strcmp(role, "server")) server();
 	else if (!strcmp(role, "clients")) clients(secs);
 	else if (!strcmp(role, "http-sink")) http_sink(secs, v[3]);
@@ -207,8 +272,9 @@ int main(int c, char **v)
 		int s = dial(v[3], 3333); (void)s;
 		duty(hash_nonce, 55, 100, secs);
 	} else if (!strcmp(role, "cpu-bench")) {
-		uint64_t n = 60000000; double t = now(CLOCK_MONOTONIC); sink_value = mix(1, n);
-		printf("%.4f\n", now(CLOCK_MONOTONIC) - t);
+		uint64_t rounds = 0; double start = now(CLOCK_MONOTONIC);
+		for (; now(CLOCK_MONOTONIC) - start < secs; rounds++) sink_value = mix(rounds, 100000);
+		printf("%.0f\n", rounds / (now(CLOCK_MONOTONIC) - start));
 	} else if (!strcmp(role, "net-bench")) {
 		char *buf = calloc(1, 4096); int s = dial(v[3], 9000); uint64_t calls = 0;
 		double start = now(CLOCK_MONOTONIC);

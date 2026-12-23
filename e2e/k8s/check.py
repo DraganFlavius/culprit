@@ -31,6 +31,7 @@ for name, cls, peer in (("shop/reports/worker", "cross-az", "10.244.9.10:9000"),
     check(f"{name}: real pod behind the Service shown", bool(t) and (t[0]["top_peer"] or "").startswith(peer), t[0]["top_peer"] if t else "")
 q = incident["quality"]
 check("zones learned from node objects", "zone eu-1a" in q["kubernetes"], q["kubernetes"])
+check("rows carry the node's zone", incident["zone"] == "eu-1a", incident["zone"])
 check("address translation active", q["nat"].startswith("active"), q["nat"])
 check("no data lost", not {k for k in q["lost"] if k != "stack_records"}, str(q["lost"]))
 

@@ -1,0 +1,51 @@
+# Architecture
+
+```mermaid
+flowchart LR
+  subgraph kernel [Kernel, ebpf/]
+    cpu[CPU samples, 49 Hz]
+    net[TCP and UDP bytes per socket]
+    nat[Address translation]
+    sig[exec, connect, open, bpf]
+    maps[(Aggregating maps)]
+    cpu --> maps
+    net --> maps
+    nat --> net
+  end
+  subgraph agent [Agent, agent/]
+    collect[Collect per window]
+    price[Price and compare with the baseline]
+    collect --> price
+  end
+  maps -- drained every 5 s --> collect
+  sig -- ring buffer --> collect
+  k8s[Kubernetes API: names, zones] --> collect
+  cg[cgroup v2: exact CPU] --> collect
+  price --> html[report.json, report.html]
+  price --> log[Changes as JSON lines]
+  price -. optional .-> ch[(Your ClickHouse)]
+```
+
+| Path | What |
+|---|---|
+| `common/` | The kernel/user-space contract. Rust structs and the C header come from one definition; hidden padding does not compile. |
+| `ebpf/` | The probes, in C: reading kernel structs portably needs CO-RE relocations, which stable rustc cannot emit. |
+| `agent/` | Loader, collector, prices, verdicts, reports, Kubernetes names, export. |
+| `deploy/` | Helm chart and ClickHouse schema. |
+| `e2e/` | Tests on real kernels and a real Kubernetes node. |
+
+## Decisions worth knowing
+
+**Aggregate in the kernel.** Only rare security signals travel as events. CPU and bytes are summed in maps whose size is bounded by processes and traffic classes, never by ports or addresses.
+
+**No race when draining.** Every aggregate key carries an epoch. The agent flips the epoch, waits, then reads and deletes keys no probe writes any more. Clearing a live map would lose what arrives in between.
+
+**Count what the kernel accepted.** Bytes come from the return value of `tcp_sendmsg`. Its size argument is only what the application offered, and a non-blocking writer offers the same bytes again on every retry.
+
+**Price the pod, not the Service.** An application connects to a virtual address. The agent watches NAT choose the backend and imports connections that were open before it started. A private address it cannot place is listed as `unknown-zone` and never priced.
+
+**Stay inside a budget.** The agent times its own probes. Above `budget_percent` it sheds detail in steps: fewer stacks, then estimated network, then no network. CPU and security stay on. Estimated traffic never raises a cost alarm.
+
+**Alarm rarely.** A cost change must last three windows, so a rollout or a cron job alarms nobody. An attack is reported at once. Work done by the container runtime itself is never called a regression.
+
+**Lose nothing silently.** A failed map insert is counted and shown. Exports go to disk first, survive an outage of the database, and are sent before the agent exits.

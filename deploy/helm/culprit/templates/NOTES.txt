@@ -1,4 +1,6 @@
 culprit runs on every node and learns what is normal before it compares anything.
 
-  kubectl -n {{ .Release.Namespace }} logs ds/{{ .Release.Name }} -f      findings, one JSON line each
-  {{ .Values.stateDir }}/report.html on a node                last window, readable
+  kubectl -n {{ .Release.Namespace }} logs ds/{{ .Release.Name }} -f
+      findings, one JSON line each
+  {{ .Values.stateDir }}/report.html, on each node
+      the last window, readable
