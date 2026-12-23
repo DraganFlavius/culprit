@@ -1,4 +1,4 @@
-FROM rust:1.97.0-trixie AS build
+FROM rust:1.100.1-trixie AS build
 RUN apt-get update && apt-get install -y --no-install-recommends clang libbpf-dev linux-libc-dev
 WORKDIR /src
 COPY . .
