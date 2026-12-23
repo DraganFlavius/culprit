@@ -1,5 +1,5 @@
 # Same version as rust-toolchain.toml. Images are pinned by digest; Dependabot moves both.
-FROM rust:1.97.0-trixie@sha256:b92b8c8574f8f3b207fcb0912fb3e2de4041580b5934d90312d53938c9a038a9 AS build
+FROM rust:1.100.1-trixie AS build
 RUN apt-get update && apt-get install -y --no-install-recommends clang libbpf-dev linux-libc-dev
 WORKDIR /src
 COPY . .
