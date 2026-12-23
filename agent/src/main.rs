@@ -20,6 +20,7 @@ mod symbols;
 use std::{
     collections::BTreeMap,
     fs,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     process::ExitCode,
     sync::atomic::{AtomicBool, Ordering},
@@ -31,7 +32,7 @@ use anyhow::{bail, Context, Result};
 
 use analyze::{analyze, Known, Quality, Report, Window};
 use baseline::{write_atomic, Baseline};
-use collect::Collector;
+use collect::{Collector, Workload};
 use config::Config;
 use governor::{Governor, Level};
 use probes::{Probes, DROP_NAMES};
@@ -106,6 +107,8 @@ struct Engine {
     vcpus: usize,
     dropped: [u64; DROP_NAMES.len()],
     note: Option<String>,
+    /// Up to when everything has been read from the kernel.
+    read_until: Instant,
 }
 
 impl Engine {
@@ -120,8 +123,12 @@ impl Engine {
             Some(Ok(mut c)) => {
                 c.refresh(false);
                 match c.zones() {
-                    Ok(z) => note = Some(learn_zones(&mut cfg, z)),
-                    Err(e) => note = Some(format!("zones unknown: {e:#}")),
+                    Some(Ok(z)) => {
+                        cfg.learn_cidrs(ranges(&cfg, &z));
+                        note = Some(zone_note(&mut cfg, &z));
+                    }
+                    Some(Err(e)) => note = Some(format!("zones unknown: {e:#}")),
+                    None => {}
                 }
                 Some(c)
             }
@@ -139,14 +146,52 @@ impl Engine {
             vcpus,
             dropped,
             note,
+            read_until: Instant::now(),
         })
+    }
+
+    /// Learns the zones of nodes that joined since we last looked.
+    fn learn_nodes(&mut self, workloads: &[Workload]) -> Result<()> {
+        let unknown = self.probes.unknown_zone();
+        let mut unplaced: BTreeMap<IpAddr, u64> = BTreeMap::new();
+        for w in workloads {
+            for ((class, peer), bytes) in &w.traffic_by_peer {
+                // "10.0.2.7:443", or without a port when it is not known.
+                let with_port = peer.parse::<SocketAddr>().map(|p| p.ip());
+                if let (true, Ok(ip)) = (*class == unknown, with_port.or_else(|_| peer.parse())) {
+                    *unplaced.entry(ip).or_default() += bytes;
+                }
+            }
+        }
+        let mut largest: Vec<_> = unplaced.into_iter().collect();
+        largest.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
+        let Some(cluster) = self.collector.cluster() else {
+            return Ok(());
+        };
+        if let Some(all) = cluster.zones() {
+            let all = all?;
+            self.cfg.learn_cidrs(ranges(&self.cfg, &all));
+            self.note = Some(zone_note(&mut self.cfg, &all));
+        } else if !largest.is_empty() {
+            let new = cluster.locate(largest.into_iter().map(|(ip, _)| ip))?;
+            let new = ranges(&self.cfg, &new);
+            if new.is_empty() {
+                return Ok(());
+            }
+            self.cfg.learn_more_cidrs(new);
+        } else {
+            return Ok(());
+        }
+        self.probes.load_zones(&self.cfg)
     }
 
     /// Observes for `length` and returns the finished report.
     fn window(&mut self, length: Duration, known: &Known, export_lost: u64) -> Result<Report> {
-        let started = Instant::now();
-        let deadline = started + length;
-        let mut tick = started + TICK;
+        // Counting never stops, so a window begins where the last one was read,
+        // not after the report, the export and the API calls in between.
+        let started = std::mem::replace(&mut self.read_until, Instant::now());
+        let deadline = Instant::now() + length;
+        let mut tick = Instant::now() + TICK;
         while Instant::now() < deadline && !STOP.load(Ordering::Relaxed) {
             thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
             self.collector.on_signals(&mut self.probes);
@@ -159,8 +204,12 @@ impl Engine {
             }
         }
         self.collector.flush(&mut self.probes, &self.cfg)?;
-        let seconds = started.elapsed().as_secs_f64();
+        self.read_until = Instant::now();
+        let seconds = (self.read_until - started).as_secs_f64();
         let workloads = self.collector.take_window(&self.cfg);
+        if let Err(e) = self.learn_nodes(&workloads) {
+            self.note = Some(format!("new nodes may be missing: {e:#}"));
+        }
         let unknown = self.probes.unknown_zone();
         if workloads.iter().any(|w| w.traffic.contains_key(&unknown)) {
             // IPVS edits the connection table without calling our probe.
@@ -200,29 +249,25 @@ impl Engine {
     }
 }
 
-/// Uses the cluster's own node zones when the price sheet names classes for them.
-fn learn_zones(cfg: &mut Config, z: k8s::Zones) -> String {
-    let id = |n: &Option<String>| n.as_ref().and_then(|n| cfg.class_id(n));
-    let (same, cross) = (
-        id(&cfg.kubernetes.same_zone_class),
-        id(&cfg.kubernetes.cross_zone_class),
-    );
-    let Some(own) = z.own else {
+/// Address ranges of nodes with the price classes the operator chose for them.
+fn ranges(cfg: &Config, z: &k8s::Zones) -> Vec<(u16, String)> {
+    let of = |class: &Option<String>, ranges: &[String]| -> Vec<(u16, String)> {
+        match class.as_ref().and_then(|c| cfg.class_id(c)) {
+            Some(id) => ranges.iter().map(|r| (id, r.clone())).collect(),
+            None => vec![],
+        }
+    };
+    let mut all = of(&cfg.kubernetes.same_zone_class, &z.same);
+    all.extend(of(&cfg.kubernetes.cross_zone_class, &z.cross));
+    all
+}
+
+fn zone_note(cfg: &mut Config, z: &k8s::Zones) -> String {
+    let Some(own) = &z.own else {
         return "this node has no topology.kubernetes.io/zone label".into();
     };
-    let mut learned = Vec::new();
-    learned.extend(
-        same.into_iter()
-            .flat_map(|c| z.same.iter().map(move |n| (c, n.clone()))),
-    );
-    learned.extend(
-        cross
-            .into_iter()
-            .flat_map(|c| z.cross.iter().map(move |n| (c, n.clone()))),
-    );
-    let n = learned.len();
-    cfg.learn_cidrs(learned);
-    cfg.node.zone.clone_from(&own);
+    cfg.node.zone.clone_from(own);
+    let n = z.same.len() + z.cross.len();
     format!("zone {own}, {n} ranges learned from nodes")
 }
 

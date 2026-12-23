@@ -23,7 +23,7 @@ use culprit_abi as abi;
 use crate::{
     config::Config,
     conntrack,
-    net::{octets, parse_cidr},
+    net::{network, octets, parse_cidr},
 };
 
 static OBJECT: &[u8] = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/culprit.bpf.o"));
@@ -108,6 +108,8 @@ pub struct Probes {
     pub nat_status: String,
     btf: Btf,
     unknown_zone: u16,
+    /// What the kernel's table of price classes holds.
+    ranges: Map<([u8; 16], u32), u16>,
     bpf: Ebpf,
 }
 
@@ -158,6 +160,7 @@ impl Probes {
             nat_status: String::new(),
             btf,
             unknown_zone,
+            ranges: Map::new(),
             bpf,
         };
         // Policy and translations first, traffic probes last: a socket's class is
@@ -173,12 +176,23 @@ impl Probes {
 
     pub fn load_zones(&mut self, cfg: &Config) -> Result<()> {
         // Built-in private ranges come first so any declared CIDR overrides them.
+        let mut want = Map::new();
         for (id, cidr) in cfg.cidrs() {
-            let (addr, len) = parse_cidr(cidr)?;
-            self.zones
-                .insert(&LpmKey::new(len, addr), u32::from(id), 0)
-                .with_context(|| format!("zone {cidr}"))?;
+            want.insert(network(parse_cidr(cidr)?), id);
         }
+        // Add before removing: an address must not fall through in between.
+        for (range, id) in &want {
+            if self.ranges.get(range) != Some(id) {
+                let key = LpmKey::new(range.1, range.0);
+                self.zones
+                    .insert(&key, u32::from(*id), 0)
+                    .context("add a price class range")?;
+            }
+        }
+        for range in self.ranges.keys().filter(|r| !want.contains_key(*r)) {
+            let _ = self.zones.remove(&LpmKey::new(range.1, range.0));
+        }
+        self.ranges = want;
         Ok(())
     }
 

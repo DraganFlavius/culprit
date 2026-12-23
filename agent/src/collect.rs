@@ -351,6 +351,10 @@ impl Collector {
         }
     }
 
+    pub fn cluster(&mut self) -> Option<&mut Cluster> {
+        self.cluster.as_mut()
+    }
+
     pub fn cluster_status(&self) -> Option<&str> {
         self.cluster.as_ref().map(|c| c.status.as_str())
     }

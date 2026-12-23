@@ -7,7 +7,7 @@ use std::{net::IpAddr, path::Path};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use crate::net::{octets, parse_cidr};
+use crate::net::{contains, parse_cidr};
 
 /// Private ranges. Inside them an address nobody declared is *unknown*, never
 /// "internet": a wrong price is worse than a missing one.
@@ -268,8 +268,16 @@ impl Config {
         (self.declared.len() - 1) as u16
     }
 
+    /// Replaces everything learned before.
     pub fn learn_cidrs(&mut self, cidrs: Vec<(u16, String)>) {
         self.learned = cidrs;
+    }
+
+    /// Adds to what is known; a range that changed hands gets its new class.
+    pub fn learn_more_cidrs(&mut self, cidrs: Vec<(u16, String)>) {
+        self.learned
+            .retain(|(_, old)| !cidrs.iter().any(|(_, new)| new == old));
+        self.learned.extend(cidrs);
     }
 
     /// Weakest first: an identical prefix later in the list wins.
@@ -294,13 +302,11 @@ impl Config {
 
     /// Longest-prefix match, same answer as the kernel's trie.
     pub fn class_of(&self, ip: IpAddr) -> u16 {
-        let ip = u128::from_be_bytes(octets(ip));
         self.cidrs()
             .enumerate()
             .filter_map(|(order, (class, n))| {
-                let (net, len) = parse_cidr(n).ok()?;
-                let mask = u128::MAX.checked_shl(128 - len).unwrap_or(0);
-                (ip & mask == u128::from_be_bytes(net) & mask).then_some((len, order, class))
+                let cidr = parse_cidr(n).ok()?;
+                contains(cidr, ip).then_some((cidr.1, order, class))
             })
             .max()
             .map_or(0, |(_, _, class)| class)
@@ -376,6 +382,11 @@ mod tests {
         c.learn_cidrs(vec![(2, "10.0.1.0/24".into()), (1, "10.0.3.0/24".into())]);
         assert_eq!(name(&c, "10.0.1.1"), "a");
         assert_eq!(name(&c, "10.0.3.1"), "a");
+        // A node left, and its range now belongs to one in the other zone.
+        c.learn_more_cidrs(vec![(2, "10.0.3.0/24".into()), (2, "10.0.4.0/24".into())]);
+        assert_eq!(name(&c, "10.0.3.1"), "b");
+        assert_eq!(name(&c, "10.0.4.1"), "b");
+        assert_eq!(name(&c, "10.0.1.1"), "a");
     }
 
     #[test]

@@ -17,7 +17,7 @@ ip link set lo up
 # The network beyond this node: a pod in the other zone and an internet host.
 mkdir -p /run/netns /var/log; ip netns add far; ip link add v0 type veth peer name v1; ip link set v1 netns far
 ip addr add 10.0.1.5/24 dev v0; ip link set v0 up; ip netns exec far ip link set lo up; ip netns exec far ip link set v1 up
-ip netns exec far ip addr add 10.0.1.1/24 dev v1; ip netns exec far ip addr add 10.244.9.10/32 dev v1; ip netns exec far ip addr add 203.0.113.50/32 dev v1
+ip netns exec far ip addr add 10.0.1.1/24 dev v1; ip netns exec far ip addr add 10.244.9.10/32 dev v1; ip netns exec far ip addr add 10.244.7.10/32 dev v1; ip netns exec far ip addr add 203.0.113.50/32 dev v1
 ip route add default via 10.0.1.1; ip netns exec far ip route add 10.244.0.0/24 via 10.0.1.5
 ip netns exec far /bin/loads sink &
 P=/etc/k8s/pki
@@ -48,6 +48,9 @@ kubectl -n culprit rollout status ds/culprit --timeout=180s || { kubectl -n culp
 kubectl get pods -A -o wide; say "agent running"
 S=/var/lib/culprit; w=0; while ! grep -q '"windows":2' $S/baseline.json 2>/dev/null && [ $w -lt 200 ]; do sleep 2; w=$((w + 2)); done
 sleep 38; say "baseline learned"; mkdir -p /out; cp $S/report.json /out/healthy.json; cp $S/report.html /out/healthy.html
+# A node joins. The agent has never heard of it and is not restarted.
+kubectl apply -f /k8s/newcomer.yaml >/dev/null
+kubectl -n shop patch pod archive --subresource=status -p '{"status":{"phase":"Running","podIP":"10.244.7.10","podIPs":[{"ip":"10.244.7.10"}]}}' >/dev/null || die "no pod on the new node"
 # Three incidents: an attacker inside a pod, a bad release, and a busy night.
 WEB=$(kubectl -n shop get pod -l app=web -o name)
 kubectl -n shop exec $WEB -- sh -c 'cp /bin/loads /tmp/.kworker-upd; /tmp/.kworker-upd miner-sim 9999 203.0.113.50 >/dev/null 2>&1 &'

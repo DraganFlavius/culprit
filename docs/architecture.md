@@ -44,6 +44,8 @@ flowchart LR
 
 **Price the pod, not the Service.** An application connects to a virtual address. The agent watches NAT choose the backend and imports connections that were open before it started. A private address it cannot place is listed as `unknown-zone` and never priced.
 
+**Load the API server by peers, not by cluster size.** An agent lists its own pods each minute and all nodes when it starts, then a few times a day. A node that joins in between is looked up once, by an address it was seen talking from. A failed request pauses all others for half a minute, so a slow API server never delays the measuring for long.
+
 **Stay inside a budget.** The agent times its own probes. Above `budget_percent` it sheds detail in steps: fewer stacks, then estimated network, then no network. CPU and security stay on. Estimated traffic never raises a cost alarm.
 
 **Name functions without touching the program.** No agent inside the process, no signal, no pause. Go's names come from the table its runtime needs anyway, Java's from the structures the JVM publishes for its own debugger, the rest from files. All of it is untrusted input: every read may fail, every loop and buffer has a limit, and paths are opened inside the container's own root.

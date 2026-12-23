@@ -71,7 +71,7 @@ What each setting costs, and what to do when a name is missing: [docs/languages.
 - NAT gateways, load balancers and the import of cloud invoices are not modelled.
 - Bytes exclude TCP/IP headers and retransmits. Received UDP is not counted. A socket's last bytes, up to 64 KiB, are reported when it next moves data or closes: late, not lost.
 - Service resolution follows kernel NAT (kube-proxy iptables and nftables). IPVS is picked up from the connection table with a delay; Cilium's own load balancing is untested.
-- Zones are learned when the agent starts; nodes added later need a restart, or their CIDR in the price sheet.
+- A node that joins later is recognised by the first traffic to one of its pods, within a minute; what was sent until then is listed as `unknown-zone`.
 - Export goes to ClickHouse only; no Kafka or S3 yet.
 - The baseline is an average of the learning period, so a strong daily rhythm can look like a regression. Learn over a full day where that matters.
 - Sensitive files are matched by absolute path, so a relative path or symlink evades that one signal.

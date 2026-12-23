@@ -26,7 +26,7 @@ It is a trusted node component: with the access below, whoever controls the agen
 | `NET_ADMIN` | read the connection table; the agent never changes network settings |
 | `SYS_PTRACE`, `DAC_READ_SEARCH`, `CHECKPOINT_RESTORE` | read executables of other processes, `/tmp/perf-PID.map` files and a JVM's method tables, to name functions |
 | `hostPID`, `hostNetwork` | see the node's processes and address translations |
-| Kubernetes API: `list` pods and nodes | names and zones |
+| Kubernetes API: `list` pods and nodes | names and zones; pods of its own node, and single pods elsewhere by address |
 
 Not used: privileged mode, `CAP_SYS_ADMIN`, any write to the Kubernetes API, any listening port.
 
