@@ -26,6 +26,7 @@ java-11      eclipse-temurin:11
 java-17      eclipse-temurin:17
 java-21      eclipse-temurin:21
 java-25      eclipse-temurin:25
+java-21-musl eclipse-temurin:21-alpine
 node-20      node:20-slim
 node-22      node:22-slim
 node-24      node:24-slim
@@ -52,10 +53,12 @@ label = "test machine"
 hourly_usd = 0.2
 [internet]
 tx_usd_per_gb = 0.09
+rx_usd_per_gb = 0.0
 [[class]]
 name = "bridge"
 cidrs = ["$subnet"]
 tx_usd_per_gb = 0.01
+rx_usd_per_gb = 0.0
 [agent]
 budget_percent = 100.0
 TOML
