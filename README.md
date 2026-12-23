@@ -52,7 +52,7 @@ Every report also states what the agent itself cost and what it lost. More in [d
 
 ## Known limits
 
-- Tested on x86_64 with stock Ubuntu kernels 5.15 and 6.8, and on WSL2 6.18. Needs 5.15 or later with BTF and cgroup v2. On ARM the kernel has the probes it uses only since 6.0, and nothing is tested there yet.
+- Tested end to end on x86_64 with stock Ubuntu kernels 5.15 and 6.8. On ARM, CI only checks that the agent loads and measures, on Linux 7.0. Needs 5.15 or later with BTF and cgroup v2; on ARM, 6.0 or later.
 - Functions need symbols and frame pointers. Stripped binaries, including most released Go ones, show as `[unresolved]`; so do Python, Java and Node for now. Their cost per workload is still exact.
 - CPU stands for the whole price of a node; memory is not priced separately, so memory-heavy workloads look too cheap.
 - NAT gateways, load balancers and the import of cloud invoices are not modelled.
