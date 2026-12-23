@@ -23,7 +23,7 @@ Names, files and lines come from the table the Go runtime uses for its own stack
 
 The compiler inlines aggressively. The agent reads the compiler's own description of that, so a cost lands on the method it was written in, with file and line.
 
-- Between two points that the compiler describes, the next one counts, so a line can be slightly off, and in Java 8 a loop can be attributed to the method that surrounds it. `-XX:+UnlockDiagnosticVMOptions -XX:+DebugNonSafepoints` makes it exact.
+- The compiler describes only calls and safepoints, and between two of them the next one counts. A tight loop without either can therefore land on the method it was inlined into. `-XX:+UnlockDiagnosticVMOptions -XX:+DebugNonSafepoints` makes the JVM describe every instruction; profilers commonly ask for it.
 - Code that is still interpreted shows as `[java interpreter]`.
 - Without `-XX:+PreserveFramePointer` only the innermost method is known. CPU spent inside the JDK is then named after the JDK method, and traffic after the system library that sent it.
 - OpenJ9 and GraalVM native images are not supported.
@@ -45,3 +45,4 @@ The compiler inlines aggressively. The agent reads the compiler's own descriptio
 - **Read-only root file system:** Node, Python and .NET write to `/tmp`. Mount an `emptyDir` there.
 - **`[name-of-the-program]`:** the binary was stripped. Keep its symbols; debug information is optional and adds lines.
 - **Cost on the wrong caller, or none:** a library without frame pointers cut the stack. Rebuild with `-fno-omit-frame-pointer`, or in Rust with `-C force-frame-pointers=yes`.
+- **Traffic owned by `send`, `write` or `[ld-musl-x86_64.so.1]`:** the image's own C library was built without frame pointers. Seen on x86 with Debian 12 under .NET 8 and with Alpine under Java. Go is not affected. Ubuntu 24.04 images are built with them.

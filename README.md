@@ -55,7 +55,7 @@ Every report also states what the agent itself cost and what it lost. More in [d
 | Language | CPU per function | Network per function |
 |---|---|---|
 | Go 1.16+ | nothing to do, stripped or not | nothing to do |
-| Java 8+ | nothing to do | `-XX:+PreserveFramePointer` |
+| Java 8+ | nothing to do; [one flag](docs/languages.md#java) for exact inlined loops | `-XX:+PreserveFramePointer` |
 | Node | `NODE_OPTIONS=--perf-basic-prof` | the same |
 | Python 3.12+ | `PYTHONPERFSUPPORT=1` | the same |
 | .NET 8+ | `DOTNET_PerfMapEnabled=3` | the same |
