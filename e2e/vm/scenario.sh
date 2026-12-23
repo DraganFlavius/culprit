@@ -42,6 +42,7 @@ in_cg image-resizer culprit report --prices /prices.toml --seconds 1 --out /tmp/
 
 agent exact-blocking 18; in_cg reports-worker loads reports 8 10.0.2.10 & in_cg checkout-api checkout v2 10 & fin
 agent exact-fast 16; in_cg reports-worker loads nb-writer 8 10.0.2.10 9000 & fin
+agent exact-sendfile 14; in_cg reports-worker loads sendfile 6 10.0.2.10 & fin
 agent exact-slow 24; in_cg reports-worker loads nb-writer 8 10.0.2.10 9001 & fin
 agent exact-udp 10; in_cg reports-worker loads udp 0 10.0.2.10 & fin
 
@@ -61,8 +62,8 @@ until grep -qE "watching|error" /tmp/agent.err; do sleep 0.2; done; in_cg checko
 # Daemon: learns two windows, then an attack; the database is down at first.
 mkdir -p $O/rows; loads http-sink 25 $O/rows &
 sed 's/^window_seconds.*/window_seconds = 10/; s/^learn_windows.*/learn_windows = 2/' /prices.toml > /tmp/d.toml
-printf '\n[clickhouse]\nurl = "http://127.0.0.1:8123"\ntable = "culprit.windows"\n' >> /tmp/d.toml
-in_cg web-frontend loads frontend 90 & in_cg image-resizer loads resizer 90 & sleep 1
+printf '\n[clickhouse]\nurl = "http://127.0.0.1:8123"\ntable = "culprit.windows"\nfunctions_table = "culprit.functions"\n' >> /tmp/d.toml
+in_cg web-frontend loads frontend 90 & in_cg image-resizer loads resizer 90 & in_cg reports-worker loads reports 90 10.0.2.10 & sleep 1
 CLICKHOUSE_PASSWORD=secret culprit daemon --prices /tmp/d.toml --state $O/daemon >$O/daemon.log 2>$O/daemon.err & D=$!
 sleep 34; in_cg web-frontend /tmp/.kworker-upd miner-sim 60 203.0.113.50 & sleep 28
 kill -TERM $D; wait $D; echo "### daemon exit $?"; sleep 2; cat $O/daemon.log $O/daemon.err; clean

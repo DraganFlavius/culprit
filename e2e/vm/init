@@ -3,6 +3,8 @@ export PATH=/bin:/sbin LD_LIBRARY_PATH=/lib/x86_64-linux-gnu
 mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev 2>/dev/null
 mount -t tmpfs tmp /tmp; mount -t cgroup2 cg /sys/fs/cgroup; mount -t tracefs t /sys/kernel/tracing; mount -t tmpfs run /run
 insmod /veth.ko || echo "NO VETH"
+[ ! -f /virtio_blk.ko ] || insmod /virtio_blk.ko
+[ -b /dev/vda ] || echo "NO RESULT DISK"
 echo 2 > /proc/sys/kernel/perf_event_paranoid
 sh /scenario.sh > /tmp/log.txt 2>&1 & S=$!
 tail -f /tmp/log.txt &  # not a pipe: background workloads would hold it open

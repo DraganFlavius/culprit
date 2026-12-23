@@ -45,6 +45,11 @@ pub struct Node {
     /// What this node really costs per hour (spot, savings plan or on-demand).
     pub hourly_usd: f64,
     pub label: String,
+    /// Copied to every exported row. The zone is learned from Kubernetes.
+    #[serde(default)]
+    pub cluster: String,
+    #[serde(default)]
+    pub zone: String,
 }
 
 #[derive(Deserialize, Debug, Clone, Copy)]
@@ -104,7 +109,11 @@ impl Default for Agent {
 #[serde(deny_unknown_fields)]
 pub struct ClickHouse {
     pub url: String,
+    /// One row per workload and window.
     pub table: String,
+    /// One row per function, workload and window. Not exported when absent.
+    #[serde(default)]
+    pub functions_table: Option<String>,
     #[serde(default = "default_user")]
     pub user: String,
     #[serde(default = "default_spool")]

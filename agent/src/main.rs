@@ -219,6 +219,7 @@ fn learn_zones(cfg: &mut Config, z: k8s::Zones) -> String {
     );
     let n = learned.len();
     cfg.learn_cidrs(learned);
+    cfg.node.zone.clone_from(&own);
     format!("zone {own}, {n} ranges learned from nodes")
 }
 
@@ -273,7 +274,7 @@ fn daemon(a: &Args, cfg: Config) -> Result<()> {
         save(&r, &a.out)?;
         if let Some(e) = &mut exporter {
             // A full disk must not stop the measuring.
-            if let Err(err) = export::rows(&r, &node).and_then(|rows| e.push(r.unix_time, &rows)) {
+            if let Err(err) = e.write(&r, &node) {
                 eprintln!("export: {err:#}");
             }
         }

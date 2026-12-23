@@ -39,8 +39,12 @@ if ! command -v helm >/dev/null; then
   tar -xzf /tmp/helm.tar.gz -C /usr/local/bin --strip-components=1 linux-amd64/helm
 fi
 
-save() { cp -r "$WORK"/*console.log "$WORK"/result/out "$out/" 2>/dev/null || true; cp -r "$WORK/k8s-result/out" "$out/kubernetes" 2>/dev/null || true; }
-trap save EXIT
+save() { # directory under target/e2e
+  mkdir -p "$out/$1"
+  cp -r "$WORK"/*console.log "$WORK"/result/out "$out/$1/" 2>/dev/null || true
+  cp -r "$WORK/k8s-result/out" "$out/$1/kubernetes" 2>/dev/null || true
+}
+trap "save 6.8" EXIT
 [ -w /dev/kvm ] && say "KVM is available" || say "no KVM: emulating the CPU"
 export PATH="$CARGO_TARGET_DIR/release:$WORK:$PATH" PRICES=config/prices.example.toml
 overhead() {
@@ -53,7 +57,9 @@ overhead() {
 failed=()
 stage() { say "$1"; bash -euo pipefail -c "$2" || failed+=("$1"); } # one failure must not hide the next
 export -f overhead
-stage "stock Ubuntu 6.8 kernel in a VM" e2e/vm/run.sh
+stage "stock Ubuntu 5.15 kernel in a VM" "KERNEL=5.15 e2e/vm/run.sh"
+save 5.15
+stage "stock Ubuntu 6.8 kernel in a VM" e2e/vm/run.sh # last: the Kubernetes test boots this one
 stage "Kubernetes node, installed from the image and the chart" "AGENT_IMAGE='$image' e2e/k8s/run.sh"
 stage "overhead on this machine: $(uname -r), $(nproc) CPUs" "overhead | tee '$out/overhead.txt'"
 if [ ${#failed[@]} -gt 0 ]; then printf 'FAILED: %s\n' "${failed[@]}"; exit 1; fi

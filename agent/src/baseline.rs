@@ -131,6 +131,8 @@ fn blend_cpu(m: &mut WorkloadReport, w: &WorkloadReport, n: f64) {
             m.functions.push(FunctionCost {
                 usd_month: 0.0,
                 cores: 0.0,
+                net_usd_month: 0.0, // compared per class, not per function
+                net_error: 0.0,
                 ..f.clone()
             });
         }

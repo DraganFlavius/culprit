@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sendfile.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -103,6 +104,19 @@ static void nb_writer(double secs, const char *ip, int port)
 	printf("truth nb-writer sent=%lu\n", sent);
 }
 
+// A web server's way of sending a file. Linux before 6.5 has a separate path for it.
+static void send_file(int secs, const char *ip)
+{
+	char path[] = "/tmp/fileXXXXXX", block[65536] = { 1 }; int f = mkstemp(path), s = dial(ip, 9000); uint64_t sent = 0;
+	for (int i = 0; i < 16; i++) if (write(f, block, sizeof block) != sizeof block) exit(1);
+	unlink(path);
+	for (double start = now(CLOCK_MONOTONIC); now(CLOCK_MONOTONIC) - start < secs; usleep(50000)) {
+		off_t at = 0; ssize_t n;
+		while (at < 1 << 20 && (n = sendfile(s, f, &at, (1 << 20) - at)) > 0) sent += n;
+	}
+	printf("truth sendfile sent=%lu\n", sent);
+}
+
 static void slow_sink(int port)
 {
 	struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port) }; static char b[65536]; int one = 1;
@@ -187,6 +201,7 @@ int main(int c, char **v)
 	else if (!strcmp(role, "slow-sink")) slow_sink(9001);
 	else if (!strcmp(role, "nb-writer")) nb_writer(secs, v[3], atoi(v[4]));
 	else if (!strcmp(role, "udp")) udp(v[3], 9000);
+	else if (!strcmp(role, "sendfile")) send_file(secs, v[3]);
 	else if (!strcmp(role, "server")) server();
 	else if (!strcmp(role, "clients")) clients(secs);
 	else if (!strcmp(role, "http-sink")) http_sink(secs, v[3]);

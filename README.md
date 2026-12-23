@@ -55,9 +55,13 @@ It needs neither privileged mode nor `CAP_SYS_ADMIN`. [SECURITY.md](SECURITY.md)
 | TCP bytes per workload and zone | return value of `tcp_sendmsg`, argument of `tcp_cleanup_rbuf` | exact at socket level |
 | Zone of a Kubernetes Service | the backend NAT chose, caught in `nf_nat_setup_info` | exact |
 | Function and peer behind the bytes | one stack per 64 KiB | sampled |
+| Network dollars per function | those samples split the exact total | sampled, error shown; traffic too small to sample stays on its own line |
+| Share of idle capacity | the node's price divided over the cores in use | exact split of the price you configured |
 | Risk score | sum of named signals; 60 raises the alarm | explainable rules |
 
 **No clear() race.** Every aggregate key carries an epoch. The daemon flips the epoch, waits, then reads and deletes keys no probe writes any more.
+
+**Reconciling with the invoice.** For every window, CPU plus idle share over all exported rows is the price of the node, and a workload's functions add up to the workload. The view `culprit.daily` sums it per day. The price itself is yours: enter what you really pay, not the list price.
 
 **Services.** An application connects to a virtual address; the zone, and the price, belong to the pod behind it. The agent sees the translation when the first packet picks a backend, and imports connections that were open before it started. A private address it cannot place is listed as `unknown-zone` and never priced.
 
@@ -67,13 +71,14 @@ It needs neither privileged mode nor `CAP_SYS_ADMIN`. [SECURITY.md](SECURITY.md)
 
 ## Known limits
 
-- Tested on x86_64, Linux 6.8 only. Needs BTF, cgroup v2 and `bpf_task_pt_regs` (5.15+).
-- Overhead on real hardware is not measured yet; all tests so far ran under CPU emulation. There, normal load stays under 1% of the node, while a flood of 1 KiB sends loses about 24% throughput with exact counting and about 10% once the governor reacts. `e2e/workloads/overhead.sh` measures it on a real host.
+- Tested on x86_64 with stock Ubuntu kernels 5.15 and 6.8, and on WSL2 6.18. Needs 5.15 or later with BTF and cgroup v2. On ARM the kernel has the probes it uses only since 6.0, and nothing is tested there yet.
+- Overhead was measured on one laptop (8 threads, virtualised). Normal load costs 0.5% to 1.1% of a 2-vCPU node. A CPU-bound neighbour shows no measurable slowdown. A flood of 350,000 sends of 1 KiB per second loses about 13% to 23%, with a wide spread between runs. `e2e/workloads/overhead.sh` measures it on your own host.
+- CPU stands for the whole price of a node; memory is not priced separately, so memory-heavy workloads look too cheap.
 - Functions need symbols and frame pointers. Stripped binaries, including most released Go ones, show as `[unresolved]`; so do Python, Java and Node for now. Their cost per workload is still exact.
 - A socket's last bytes, up to 64 KiB, are reported when it next moves data or closes. They are late, not lost.
 - Bytes exclude TCP/IP headers and retransmits. Received UDP is not counted.
 - Service resolution follows kernel NAT (kube-proxy iptables and nftables). IPVS is picked up from the connection table with a delay; Cilium's own load balancing is untested.
-- NAT gateways, load balancers and AWS CUR import are not modelled. Memory cost is not split out.
+- NAT gateways, load balancers and AWS CUR import are not modelled.
 - Zones are learned when the agent starts; nodes added later need a restart, or their CIDR in the price sheet.
 - Export goes to ClickHouse only; no Kafka or S3 yet.
 - The baseline is an average of the learning period, so a strong daily rhythm can look like a regression. Learn over a full day where that matters.

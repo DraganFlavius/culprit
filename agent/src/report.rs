@@ -4,7 +4,7 @@
 use std::fmt::Write;
 
 use crate::{
-    analyze::{Report, TrafficCost, Verdict, WorkloadReport, NOTABLE_BYTES},
+    analyze::{FunctionCost, Report, TrafficCost, Verdict, WorkloadReport, NOTABLE_BYTES},
     config::UNKNOWN,
     governor::Level,
 };
@@ -107,17 +107,12 @@ pub fn text(r: &Report) -> String {
             w.usd_month,
             plain(&w.explanation)
         );
-        for f in w
-            .functions
-            .iter()
-            .filter(|f| f.usd_month >= w.cpu_usd_month * MIN_SHARE)
-            .take(4)
-        {
+        for f in notable(w).take(4) {
             let _ = writeln!(
                 o,
-                "    cpu ${:>7.2} ±{:.0}%  {}  {}",
-                f.usd_month,
-                f.error * 100.0,
+                "    cpu {:>14}  net {:>14}  {}  {}",
+                dollars(f.usd_month, f.error),
+                dollars(f.net_usd_month, f.net_error),
                 plain(&f.name),
                 plain(f.location.as_deref().unwrap_or(""))
             );
@@ -156,6 +151,20 @@ pub fn text(r: &Report) -> String {
         let _ = writeln!(o, "{name}: {}", plain(&value));
     }
     o
+}
+
+/// Functions worth a line, by CPU and network together.
+fn notable(w: &WorkloadReport) -> impl Iterator<Item = &FunctionCost> {
+    let floor = (w.usd_month * MIN_SHARE).max(0.005);
+    w.functions.iter().filter(move |f| f.total() >= floor)
+}
+
+fn dollars(v: f64, error: f64) -> String {
+    if v < 0.005 {
+        "-".into()
+    } else {
+        format!("${v:.2} ±{:.0}%", error * 100.0)
+    }
 }
 
 fn price(t: &TrafficCost) -> String {
@@ -370,23 +379,23 @@ fn card(o: &mut String, w: &WorkloadReport, max: f64) {
                 .collect::<String>()
         );
     }
-    o.push_str("<details><summary>Functions and traffic</summary><div class=\"scroll\"><table><tr><th>Function</th><th class=\"n\">$/month</th><th class=\"n\">±</th></tr>");
-    for f in w
-        .functions
-        .iter()
-        .filter(|f| f.usd_month >= w.cpu_usd_month * MIN_SHARE)
-    {
+    o.push_str("<details><summary>Functions and traffic</summary><div class=\"scroll\"><table><tr><th>Function</th><th class=\"n\">CPU per month</th><th class=\"n\">Network per month</th></tr>");
+    for f in notable(w) {
         let _ = write!(
             o,
-            "<tr><td><code>{}</code>{}</td><td class=\"n\">{:.2}</td><td class=\"n\">{:.0}%</td></tr>",
+            "<tr><td><code>{}</code>{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td></tr>",
             esc(&f.name),
-            f.location.as_ref().map(|l| format!("<br><span class=\"dim\">{}</span>", esc(l))).unwrap_or_default(),
-            f.usd_month, f.error * 100.0
+            f.location
+                .as_ref()
+                .map(|l| format!("<br><span class=\"dim\">{}</span>", esc(l)))
+                .unwrap_or_default(),
+            dollars(f.usd_month, f.error),
+            dollars(f.net_usd_month, f.net_error)
         );
     }
     o.push_str("</table>");
     if !w.traffic.is_empty() {
-        o.push_str("<table><tr><th>Traffic</th><th class=\"n\">Sent</th><th class=\"n\">Received</th><th class=\"n\">$/month</th></tr>");
+        o.push_str("<table><tr><th>Traffic</th><th class=\"n\">Sent</th><th class=\"n\">Received</th><th class=\"n\">$ per month</th></tr>");
         for t in &w.traffic {
             let _ = write!(
                 o,

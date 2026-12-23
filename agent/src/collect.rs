@@ -23,7 +23,7 @@ use crate::{
 };
 
 /// `weight` compensates for skipped samples; `seen` is what the error depends on.
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Hits {
     pub weight: u64,
     pub seen: u64,
@@ -58,8 +58,8 @@ pub struct Workload {
     pub processes: BTreeMap<u32, Process>,
     /// class -> (tx, rx) bytes
     pub traffic: BTreeMap<u16, (u64, u64)>,
-    /// Sampled detail, for ranking only.
-    pub traffic_by_function: HashMap<(u16, Function), u64>,
+    /// Sampled detail: one stack per 64 KiB, weighted by the bytes it stands for.
+    pub traffic_by_function: HashMap<(u16, Function), Hits>,
     pub traffic_by_peer: HashMap<(u16, String), u64>,
 }
 
@@ -170,7 +170,9 @@ impl Collector {
     /// Takes one closed epoch out of the kernel.
     pub fn flush(&mut self, probes: &mut Probes, cfg: &Config) -> Result<()> {
         self.on_signals(probes);
-        let one_in = probes.knobs().cpu_one_in; // constant within an epoch
+        // Both are constant within an epoch.
+        let one_in = probes.knobs().cpu_one_in;
+        let stack_every = u64::from(probes.knobs().stack_every.max(1));
         let d = probes.drain()?;
         let empty = Vec::new();
 
@@ -209,7 +211,9 @@ impl Collector {
                 p => std::net::SocketAddr::new(address(&key.peer), p).to_string(),
             };
             let w = self.window.entry(key.cgroup).or_default();
-            *w.traffic_by_function.entry((key.class_id, f)).or_default() += bytes;
+            let h = w.traffic_by_function.entry((key.class_id, f)).or_default();
+            h.weight += bytes;
+            h.seen += bytes.div_ceil(stack_every);
             *w.traffic_by_peer.entry((key.class_id, peer)).or_default() += bytes;
         }
         let loopback = cfg.class_id(LOOPBACK);
@@ -363,7 +367,9 @@ fn merge(into: &mut Workload, w: Workload) {
         t.1 += rx;
     }
     for (k, n) in w.traffic_by_function {
-        *into.traffic_by_function.entry(k).or_default() += n;
+        let h = into.traffic_by_function.entry(k).or_default();
+        h.weight += n.weight;
+        h.seen += n.seen;
     }
     for (k, n) in w.traffic_by_peer {
         *into.traffic_by_peer.entry(k).or_default() += n;
