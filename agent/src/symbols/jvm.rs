@@ -8,6 +8,8 @@
 
 use std::collections::HashMap;
 
+use anyhow::{Context, Result};
+
 use super::process::Memory;
 
 /// Offsets of the fields we follow, as this JVM published them.
@@ -130,11 +132,12 @@ const MAX_INLINED: usize = 64;
 
 impl Jvm {
     /// `base` is where the first page of libjvm.so is mapped.
-    pub fn open(m: &mut Memory, base: u64) -> Option<Self> {
-        let exports = Exports::open(m, base)?;
+    pub fn open(m: &mut Memory, base: u64) -> Result<Self> {
+        let exports = Exports::open(m, base).context("no dynamic symbols")?;
         let mut variable = |name: &str| {
-            let at = exports.find(m, name)?;
-            m.u64(at)
+            let at = exports.find(m, name);
+            at.and_then(|at| m.u64(at))
+                .with_context(|| format!("no symbol {name}"))
         };
         let table = variable("gHotSpotVMStructs")?;
         let stride = variable("gHotSpotVMStructEntryArrayStride")?;
@@ -149,42 +152,55 @@ impl Jvm {
 
         // Offset of each field, and address of each static one.
         let mut fields: HashMap<(String, String), (u64, u64)> = HashMap::new();
-        for i in 0..MAX_ENTRIES {
-            let entry = table.checked_add(i.checked_mul(stride)?)?;
-            let name = m.u64(entry + type_at)?;
-            if name == 0 {
-                break;
+        let mut read_fields = || {
+            for i in 0..MAX_ENTRIES {
+                let entry = table.checked_add(i.checked_mul(stride)?)?;
+                let name = m.u64(entry + type_at)?;
+                if name == 0 {
+                    break;
+                }
+                let ty = m.text(name)?;
+                if !WANTED.contains(&ty.as_str()) {
+                    continue;
+                }
+                let field = m.u64(entry + field_at)?;
+                let value = (m.u64(entry + offset_at)?, m.u64(entry + address_at)?);
+                fields.insert((ty, m.text(field)?), value);
             }
-            let ty = m.text(name)?;
-            if !WANTED.contains(&ty.as_str()) {
-                continue;
-            }
-            let field = m.u64(entry + field_at)?;
-            let value = (m.u64(entry + offset_at)?, m.u64(entry + address_at)?);
-            fields.insert((ty, m.text(field)?), value);
-        }
+            Some(())
+        };
+        read_fields().context("cannot read the table of fields")?;
         let mut sizes: HashMap<String, u64> = HashMap::new();
-        for i in 0..MAX_ENTRIES {
-            let entry = types.checked_add(i.checked_mul(type_stride)?)?;
-            let name = m.u64(entry + type_name)?;
-            if name == 0 {
-                break;
+        let mut read_sizes = || {
+            for i in 0..MAX_ENTRIES {
+                let entry = types.checked_add(i.checked_mul(type_stride)?)?;
+                let name = m.u64(entry + type_name)?;
+                if name == 0 {
+                    break;
+                }
+                let ty = m.text(name)?;
+                if SIZED.contains(&ty.as_str()) {
+                    sizes.insert(ty, m.u64(entry + type_size)?);
+                }
             }
-            let ty = m.text(name)?;
-            if SIZED.contains(&ty.as_str()) {
-                sizes.insert(ty, m.u64(entry + type_size)?);
-            }
-        }
+            Some(())
+        };
+        read_sizes().context("cannot read the table of types")?;
         // The first of several places a field has lived in over the versions.
         let any = |places: &[(&str, &str)]| {
             places
                 .iter()
                 .find_map(|(t, f)| fields.get(&(t.to_string(), f.to_string())))
+                .with_context(|| format!("no field {places:?}"))
         };
         let at = |t: &str, f: &str| any(&[(t, f)]).map(|v| v.0);
+        let size = |t: &str| {
+            let size = sizes.get(t).copied();
+            size.with_context(|| format!("no size of {t}"))
+        };
 
         let heaps = match any(&[("CodeCache", "_heaps")]) {
-            Some((_, address)) => Heaps::Many {
+            Ok((_, address)) => Heaps::Many {
                 at: *address,
                 len: any(&[
                     ("GrowableArrayBase", "_len"),
@@ -193,21 +209,21 @@ impl Jvm {
                 .0,
                 data: at("GrowableArray<int>", "_data")?,
             },
-            None => Heaps::One {
+            Err(_) => Heaps::One {
                 at: any(&[("CodeCache", "_heap")])?.1,
             },
         };
         let mut debug = || {
             let pcs_offset = at("nmethod", "_scopes_pcs_offset")?;
             let version = any(&[("Abstract_VM_Version", "_vm_major_version")]);
-            let version = version.and_then(|v| m.u32(v.1)).unwrap_or(0);
-            let (layout, excess) = if let Some(data) = at("nmethod", "_immutable_data") {
+            let version = version.ok().and_then(|v| m.u32(v.1)).unwrap_or(0);
+            let (layout, excess) = if let Ok(data) = at("nmethod", "_immutable_data") {
                 let metadata = match at("CodeBlob", "_mutable_data") {
-                    Some(data) => Metadata::Apart {
+                    Ok(data) => Metadata::Apart {
                         data,
                         relocations: at("CodeBlob", "_relocation_size")?,
                     },
-                    None => Metadata::InBlob {
+                    Err(_) => Metadata::InBlob {
                         data: at("CodeBlob", "_data_offset")?,
                         offset: at("nmethod", "_metadata_offset")?,
                     },
@@ -223,7 +239,7 @@ impl Jvm {
                 let end = at("nmethod", "_dependencies_offset")?;
                 let metadata = at("nmethod", "_metadata_offset")?;
                 match at("CodeBlob", "_code_begin") {
-                    Some(code) => {
+                    Ok(code) => {
                         let scopes = at("CompiledMethod", "_scopes_data_begin")?;
                         let layout = Layout::Pointers {
                             code,
@@ -233,7 +249,7 @@ impl Jvm {
                         };
                         (layout, u32::from(version >= 20))
                     }
-                    None => {
+                    Err(_) => {
                         let layout = Layout::Inside {
                             code: at("CodeBlob", "_code_offset")?,
                             scopes: at("nmethod", "_scopes_data_offset")?,
@@ -244,20 +260,19 @@ impl Jvm {
                     }
                 }
             };
-            Some(Debug {
+            anyhow::Ok(Debug {
                 layout,
                 pcs_offset,
                 pc: at("PcDesc", "_pc_offset")?,
                 scope: at("PcDesc", "_scope_decode_offset")?,
-                pc_size: *sizes.get("PcDesc")?,
+                pc_size: size("PcDesc")?,
                 excess,
             })
         };
-        let debug = debug();
         let source = "_source_file_name_index";
         let low = at("VirtualSpace", "_low")?;
         let memory = at("CodeHeap", "_memory")?;
-        Some(Self {
+        Ok(Self {
             heaps,
             heap: Heap {
                 low: memory + low,
@@ -265,24 +280,25 @@ impl Jvm {
                 segments: at("CodeHeap", "_segmap")? + low,
                 log2: at("CodeHeap", "_log2_segment_size")?,
             },
-            block: *sizes.get("HeapBlock")?,
+            block: size("HeapBlock")?,
             used: at("HeapBlock", "_header").unwrap_or(0) + at("HeapBlock::Header", "_used")?,
             blob_name: at("CodeBlob", "_name")?,
             method: any(&[("nmethod", "_method"), ("CompiledMethod", "_method")])?.0,
-            debug,
+            // Names without lines and inlining are better than none.
+            debug: debug().ok(),
             flags: any(&[("ConstMethod", "_flags"), ("ConstMethod", "_flags._flags")])?.0,
             code_size: at("ConstMethod", "_code_size")?,
-            code: *sizes.get("ConstMethod")?,
+            code: size("ConstMethod")?,
             source: match (at("ConstantPool", source), at("InstanceKlass", source)) {
-                (Some(o), _) => Source::Pool(o),
-                (_, Some(o)) => Source::Class(o),
+                (Ok(o), _) => Source::Pool(o),
+                (_, Ok(o)) => Source::Class(o),
                 _ => Source::Unknown,
             },
             const_method: at("Method", "_constMethod")?,
             constants: at("ConstMethod", "_constants")?,
             name_index: at("ConstMethod", "_name_index")?,
             holder: at("ConstantPool", "_pool_holder")?,
-            pool: *sizes.get("ConstantPool")?,
+            pool: size("ConstantPool")?,
             class_name: at("Klass", "_name")?,
             symbol_length: at("Symbol", "_length")?,
             symbol_body: any(&[("Symbol", "_body"), ("Symbol", "_body[0]")])?.0,
@@ -585,7 +601,13 @@ struct Exports {
     bias: u64,
     symbols: u64,
     strings: u64,
-    hash: u64,
+    hash: Hash,
+}
+
+/// Table to look a name up in. Older linkers write only the first kind.
+enum Hash {
+    Classic(u64),
+    Gnu(u64),
 }
 
 impl Exports {
@@ -607,7 +629,8 @@ impl Exports {
         }
         let bias = base.wrapping_sub(first?);
         let dynamic = bias.wrapping_add(dynamic?);
-        let (mut symbols, mut strings, mut hash) = (None, None, None);
+        let (mut symbols, mut strings) = (None, None);
+        let (mut classic, mut gnu) = (None, None);
         for i in 0..512 {
             let (tag, value) = (m.u64(dynamic + i * 16)?, m.u64(dynamic + i * 16 + 8)?);
             // glibc has already added the load address here, musl has not.
@@ -618,9 +641,10 @@ impl Exports {
             };
             match tag {
                 0 => break,
+                4 => classic = Some(at),
                 5 => strings = Some(at),
                 6 => symbols = Some(at),
-                0x6fff_fef5 => hash = Some(at),
+                0x6fff_fef5 => gnu = Some(at),
                 _ => {}
             }
         }
@@ -628,37 +652,65 @@ impl Exports {
             bias,
             symbols: symbols?,
             strings: strings?,
-            hash: hash?,
+            hash: gnu.map(Hash::Gnu).or(classic.map(Hash::Classic))?,
         })
     }
 
-    /// Address of an exported symbol, through the GNU hash table.
+    /// Address of an exported symbol.
     fn find(&self, m: &mut Memory, name: &str) -> Option<u64> {
+        match self.hash {
+            Hash::Classic(hash) => self.find_classic(m, hash, name),
+            Hash::Gnu(hash) => self.find_gnu(m, hash, name),
+        }
+    }
+
+    fn find_classic(&self, m: &mut Memory, hash: u64, name: &str) -> Option<u64> {
+        let h = name.bytes().fold(0u32, |h, c| {
+            let h = (h << 4).wrapping_add(u32::from(c));
+            let top = h & 0xf000_0000;
+            (h ^ (top >> 24)) & !top
+        });
+        let (buckets, chains) = (m.u32(hash)?, hash + 8 + u64::from(m.u32(hash)?) * 4);
+        let mut i = m.u32(hash + 8 + u64::from(h.checked_rem(buckets)?) * 4)?;
+        for _ in 0..4096 {
+            if i == 0 {
+                break;
+            }
+            if let Some(address) = self.symbol(m, i, name) {
+                return Some(address);
+            }
+            i = m.u32(chains + u64::from(i) * 4)?;
+        }
+        None
+    }
+
+    fn find_gnu(&self, m: &mut Memory, hash: u64, name: &str) -> Option<u64> {
         let h = name.bytes().fold(5381u32, |h, c| {
             h.wrapping_mul(33).wrapping_add(u32::from(c))
         });
-        let (buckets, first, bloom) = (
-            m.u32(self.hash)?,
-            m.u32(self.hash + 4)?,
-            m.u32(self.hash + 8)?,
-        );
-        let table = self.hash + 16 + u64::from(bloom) * 8;
+        let (buckets, first, bloom) = (m.u32(hash)?, m.u32(hash + 4)?, m.u32(hash + 8)?);
+        let table = hash + 16 + u64::from(bloom) * 8;
         let chain = table + u64::from(buckets) * 4;
         let start = m.u32(table + u64::from(h.checked_rem(buckets)?) * 4)?;
         for i in (start..).take(4096) {
             let seen = m.u32(chain + u64::from(i.checked_sub(first)?) * 4)?;
             if seen | 1 == h | 1 {
-                let symbol = self.symbols + u64::from(i) * 24;
-                let text = self.strings + u64::from(m.u32(symbol)?);
-                if m.text(text)? == name {
-                    return Some(self.bias.wrapping_add(m.u64(symbol + 8)?));
+                if let Some(address) = self.symbol(m, i, name) {
+                    return Some(address);
                 }
             }
             if seen & 1 == 1 {
-                return None;
+                break;
             }
         }
         None
+    }
+
+    /// Address of symbol `i`, if this is its name.
+    fn symbol(&self, m: &mut Memory, i: u32, name: &str) -> Option<u64> {
+        let symbol = self.symbols + u64::from(i) * 24;
+        let text = self.strings + u64::from(m.u32(symbol)?);
+        (m.text(text)? == name).then_some(self.bias.wrapping_add(m.u64(symbol + 8)?))
     }
 }
 
@@ -675,7 +727,7 @@ mod tests {
         let list = std::fs::read_to_string(std::env::var("CULPRIT_JAVA_LIST").unwrap()).unwrap();
         let mut m = Memory::new(pid);
         let base = Mappings::read(pid).unwrap().jvm.expect("libjvm.so");
-        let jvm = Jvm::open(&mut m, base).expect("HotSpot's own tables");
+        let jvm = Jvm::open(&mut m, base).unwrap();
         eprintln!("{} pieces for {jvm:?}", m.held());
         let (mut checked, mut wrong) = (0, Vec::new());
         for (i, line) in list.lines().enumerate() {
@@ -718,6 +770,21 @@ mod tests {
         );
         // Code may be freed between the list and our look at it.
         assert!(checked > 500 && wrong.len() * 200 < checked);
+    }
+
+    /// The kernel's own small library is in every process and its exports are
+    /// known, whichever kind of hash table it has.
+    #[test]
+    fn exported_symbols_are_found() {
+        // SAFETY: only asks the C library for a number.
+        let base = unsafe { libc::getauxval(libc::AT_SYSINFO_EHDR) };
+        let mut m = Memory::new(std::process::id());
+        let e = Exports::open(&mut m, base).unwrap();
+        let known = ["__vdso_clock_gettime", "__kernel_clock_gettime"];
+        assert!(known.iter().any(|n| e.find(&mut m, n).is_some()));
+        assert_eq!(e.find(&mut m, "no_such_symbol"), None);
+        let same = |h: &Hash| matches!(h, Hash::Classic(_));
+        eprintln!("classic table: {}", same(&e.hash));
     }
 
     #[test]

@@ -50,10 +50,23 @@ It needs neither privileged mode nor `CAP_SYS_ADMIN`, and refuses to start witho
 
 Every report also states what the agent itself cost and what it lost. More in [docs/pricing.md](docs/pricing.md), [docs/architecture.md](docs/architecture.md) and [docs/overhead.md](docs/overhead.md).
 
+## Languages
+
+| Language | CPU per function | Network per function |
+|---|---|---|
+| Go 1.16+ | nothing to do, stripped or not | nothing to do |
+| Java 8+ | nothing to do | `-XX:+PreserveFramePointer` |
+| Node | `NODE_OPTIONS=--perf-basic-prof` | the same |
+| Python 3.12+ | `PYTHONPERFSUPPORT=1` | the same |
+| .NET 8+ | `DOTNET_PerfMapEnabled=3` | the same |
+| C, C++, Rust | keep symbols and frame pointers | the same |
+
+What each setting costs, and what to do when a name is missing: [docs/languages.md](docs/languages.md).
+
 ## Known limits
 
 - Tested on x86_64 with stock Ubuntu kernels 5.15 and 6.8, and on WSL2 6.18. Needs 5.15 or later with BTF and cgroup v2. On ARM the kernel has the probes it uses only since 6.0, and nothing is tested there yet.
-- Functions need symbols and frame pointers. Stripped binaries, including most released Go ones, show as `[unresolved]`; so do Python, Java and Node for now. Their cost per workload is still exact.
+- Costs per function need names and frame pointers. Go and Java CPU work as they are; the others may need a build flag or one environment variable, listed in [docs/languages.md](docs/languages.md). Ruby and PHP code is not split into functions yet. The cost per workload is exact in every language.
 - CPU stands for the whole price of a node; memory is not priced separately, so memory-heavy workloads look too cheap.
 - NAT gateways, load balancers and the import of cloud invoices are not modelled.
 - Bytes exclude TCP/IP headers and retransmits. Received UDP is not counted. A socket's last bytes, up to 64 KiB, are reported when it next moves data or closes: late, not lost.

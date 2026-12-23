@@ -129,7 +129,7 @@ impl Engine {
         let vcpus = thread::available_parallelism()?.get();
         let probes = Probes::start(&cfg, cfg.agent.hz, Level::Full.knobs())?;
         let governor = Governor::new(cfg.agent.budget_percent, vcpus);
-        let collector = Collector::new(cluster);
+        let collector = Collector::new(cluster, cfg.agent.java_names);
         let dropped = probes.drops();
         Ok(Self {
             cfg,

@@ -89,13 +89,13 @@ pub struct Collector {
 pub const POD_RUNTIME: &str = "(pod)";
 
 impl Collector {
-    pub fn new(cluster: Option<Cluster>) -> Self {
+    pub fn new(cluster: Option<Cluster>, java_names: bool) -> Self {
         let mut c = Self {
             cgroups: HashMap::new(),
             cpu_last: HashMap::new(),
             window: HashMap::new(),
             evidence: HashMap::new(),
-            symbols: Symbols::new(),
+            symbols: Symbols::new(java_names),
             cluster,
         };
         c.scan_cgroups();
@@ -437,7 +437,7 @@ mod tests {
 
     #[test]
     fn a_moved_process_is_judged_once_and_billed_twice() {
-        let mut c = Collector::new(None);
+        let mut c = Collector::new(None, true);
         let (host, pod) = (u64::MAX, u64::MAX - 1);
         let me = std::process::id();
         let p = Process {
@@ -474,7 +474,7 @@ mod tests {
 
     #[test]
     fn evidence_survives_the_window_but_freshness_does_not() {
-        let mut c = Collector::new(None);
+        let mut c = Collector::new(None, true);
         let me = std::process::id();
         let e = Evidence {
             cgroup: 1,

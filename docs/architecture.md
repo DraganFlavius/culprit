@@ -46,6 +46,8 @@ flowchart LR
 
 **Stay inside a budget.** The agent times its own probes. Above `budget_percent` it sheds detail in steps: fewer stacks, then estimated network, then no network. CPU and security stay on. Estimated traffic never raises a cost alarm.
 
+**Name functions without touching the program.** No agent inside the process, no signal, no pause. Go's names come from the table its runtime needs anyway, Java's from the structures the JVM publishes for its own debugger, the rest from files. All of it is untrusted input: every read may fail, every loop and buffer has a limit, and paths are opened inside the container's own root.
+
 **Alarm rarely.** A cost change must last three windows, so a rollout or a cron job alarms nobody. An attack is reported at once. Work done by the container runtime itself is never called a regression.
 
 **Lose nothing silently.** A failed map insert is counted and shown. Exports go to disk first, survive an outage of the database, and are sent before the agent exits.

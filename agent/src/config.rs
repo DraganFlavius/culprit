@@ -91,6 +91,9 @@ pub struct Agent {
     pub learn_windows: u32,
     /// Consecutive windows a cost change must last before it is reported.
     pub confirm_windows: u32,
+    /// Read the method tables in a JVM's memory. Without them Java functions
+    /// have no names; everything else about a Java workload stays the same.
+    pub java_names: bool,
 }
 
 impl Default for Agent {
@@ -101,6 +104,7 @@ impl Default for Agent {
             window_seconds: 60,
             learn_windows: 60,
             confirm_windows: 3,
+            java_names: true,
         }
     }
 }

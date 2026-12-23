@@ -113,6 +113,8 @@ pub struct Symbols {
     native: Symbolizer,
     targets: HashMap<u32, Target>,
     tables: Tables,
+    /// Whether a JVM's memory may be read.
+    java: bool,
 }
 
 /// One table per binary, however many processes run it; None for binaries that
@@ -127,11 +129,12 @@ const MAX_TABLES: usize = 4096;
 const MAX_ATTEMPTS: u8 = 10;
 
 impl Symbols {
-    pub fn new() -> Self {
+    pub fn new(java: bool) -> Self {
         Self {
             native: Symbolizer::builder().enable_inlined_fns(true).build(),
             targets: HashMap::new(),
             tables: HashMap::new(),
+            java,
         }
     }
 
@@ -227,9 +230,15 @@ impl Symbols {
                 if !t.current {
                     t.current = true;
                     match mappings.jvm {
-                        Some(base) if t.jvm.is_none() && t.attempts < MAX_ATTEMPTS => {
+                        Some(base) if self.java && t.jvm.is_none() && t.attempts < MAX_ATTEMPTS => {
                             t.attempts += 1;
-                            t.jvm = Jvm::open(&mut t.memory, base);
+                            match Jvm::open(&mut t.memory, base) {
+                                Ok(jvm) => t.jvm = Some(jvm),
+                                Err(e) if t.attempts == MAX_ATTEMPTS => {
+                                    eprintln!("no Java names for process {tgid}: {e:#}");
+                                }
+                                Err(_) => {} // it may still be starting
+                            }
                         }
                         _ => {}
                     }

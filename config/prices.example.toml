@@ -50,6 +50,7 @@ budget_percent = 1.0   # of the whole node; above it the agent sheds detail
 window_seconds = 60
 learn_windows = 60     # one hour before a workload is compared with its past
 confirm_windows = 3    # a cost change must last this long; an attack never waits
+# java_names = false   # do not read the JVM's method tables; see docs/languages.md
 
 [risk]
 # Workloads whose job is to look suspicious.

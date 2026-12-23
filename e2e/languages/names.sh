@@ -27,6 +27,7 @@ if command -v go >/dev/null; then
 fi
 
 : "${JDKS:=$(env | sed -n 's/^JAVA_HOME_[0-9]*_.*=//p' | sort -Vu)}"
+failed=
 for jdk in $JDKS; do
   "$jdk/bin/java" -version 2>&1 | head -1
   cc -shared -fPIC -I"$jdk/include" -I"$jdk/include/linux" -o "$out/list.so" "$here/java-list.c"
@@ -37,7 +38,8 @@ for jdk in $JDKS; do
   sleep 20
   python3 "$here/java-list.py" "$out/java.txt" > "$out/java.list"
   sudo CULPRIT_JAVA_PID=$java CULPRIT_JAVA_LIST="$out/java.list" "$test" --ignored --nocapture agrees_with_the_jvm ||
-    { kill $java; exit 1; }
+    { failed="$failed $jdk"; readelf -dlW "$(find "$jdk/" -name libjvm.so | head -1)" | head -60; }
   kill $java
   wait $java || true
 done
+[ -z "$failed" ] || { echo "FAILED:$failed"; exit 1; }

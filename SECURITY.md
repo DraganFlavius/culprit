@@ -24,7 +24,7 @@ It is a trusted node component: with the access below, whoever controls the agen
 |---|---|
 | `BPF`, `PERFMON` | load probes, sample CPU |
 | `NET_ADMIN` | read the connection table; the agent never changes network settings |
-| `SYS_PTRACE`, `DAC_READ_SEARCH`, `CHECKPOINT_RESTORE` | read executables of other processes to name their functions |
+| `SYS_PTRACE`, `DAC_READ_SEARCH`, `CHECKPOINT_RESTORE` | read executables of other processes, `/tmp/perf-PID.map` files and a JVM's method tables, to name functions |
 | `hostPID`, `hostNetwork` | see the node's processes and address translations |
 | Kubernetes API: `list` pods and nodes | names and zones |
 
@@ -35,10 +35,12 @@ Not used: privileged mode, `CAP_SYS_ADMIN`, any write to the Kubernetes API, any
 | Recorded | Never read |
 |---|---|
 | workload, pod and program names | packet payloads, URLs, headers |
-| function names and source lines | function arguments, memory contents |
+| function names and source lines | function arguments, variables, objects |
 | byte counts per destination class | environment variables |
 | destination IP addresses and ports | contents of the files it reports as opened |
 | paths of a fixed list of sensitive files, when opened | command-line arguments |
+
+Java is the one language whose names exist only in memory. For it the agent reads the JVM's own tables of compiled methods (class, method, file and line), never the heap or a stack, and never writes. `java_names = false` under `[agent]` turns that off.
 
 A destination IP address can be personal data under GDPR. It appears in `report.json`, `report.html` and in the text of a finding.
 
