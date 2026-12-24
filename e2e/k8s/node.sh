@@ -62,7 +62,9 @@ cp $S/report.json /out/incident.json; cp $S/report.html /out/incident.html
 kubectl -n culprit logs ds/culprit > /out/agent.log 2>&1
 kubectl -n shop get pods -o json > /out/pods.json; iptables-save -t nat > /out/nat.txt
 AGENT=$(kubectl -n culprit get pod -o name); kubectl -n culprit get $AGENT -o jsonpath='{.status.containerStatuses[0].restartCount}' > /out/restarts
-grep -E "Cap(Eff|Bnd)" /proc/$(pidof culprit)/status > /out/caps
+for p in $(pidof culprit); do # the agent and its helper
+  echo "$(tr "\0" " " < /proc/$p/cmdline | cut -d" " -f2) $(grep -E "CapEff|NoNewPrivs|Seccomp:" /proc/$p/status | tr "\n\t" "  ")"
+done > /out/caps
 cat /sys/fs/cgroup/kubepods/burstable/pod*/*/memory.peak 2>/dev/null | sort -n | tail -1 > /out/mempeak
 cat /out/agent.log; cp $L/kubelet.log $L/proxy.log $L/api.log $L/containerd.log $L/kcm.log /out/
 tar cf /dev/vdb -C / out; sync; say "=== VM DONE ==="; poweroff -f
