@@ -467,8 +467,10 @@ pub fn serve() -> Result<()> {
         let mut offsets = vec![0; word(8) as usize * 8];
         socket.read_exact(&mut offsets)?;
         let offsets: Vec<u64> = offsets
-            .chunks_exact(8)
-            .map(|b| u64::from_le_bytes(std::array::from_fn(|i| b[i])))
+            .as_chunks()
+            .0
+            .iter()
+            .map(|b| u64::from_le_bytes(*b))
             .collect();
         let k = known.entry(id).or_insert_with(|| Known {
             file,
