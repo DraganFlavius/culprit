@@ -6,8 +6,8 @@ here=$(cd "$(dirname "$0")" && pwd); app=$(cd "$here/../.." && pwd); root=$app
 work=${WORK:-$root/target/culprit-vm}; target=${CARGO_TARGET_DIR:-$root/target}
 mkdir -p "$work"; cd "$work"
 (cd "$app/agent" && cargo build --release)
-(cd "$app" && rustc -O -g -C force-frame-pointers=yes -o "$work/checkout" e2e/workloads/checkout.rs) # in the project: it pins the toolchain
-gcc -O2 -g -fno-omit-frame-pointer -fno-optimize-sibling-calls -Wall -o loads "$app/e2e/workloads/loads.c"
+(cd "$app" && rustc -O -g -C force-frame-pointers=no -o "$work/checkout" e2e/workloads/checkout.rs) # in the project: it pins the toolchain
+gcc -O2 -g -fomit-frame-pointer -fno-optimize-sibling-calls -Wall -o loads "$app/e2e/workloads/loads.c"
 # KERNEL=5.15 is the oldest supported one, from Ubuntu 22.04. Default: 6.8, from 24.04.
 case ${KERNEL:=6.8} in 5.15) suite=jammy ;; 6.8) suite=noble ;; *) echo "KERNEL must be 5.15 or 6.8"; exit 1 ;; esac
 if ! ls "kernel-$KERNEL"/boot/vmlinuz-* >/dev/null 2>&1; then
@@ -27,7 +27,7 @@ cp "$(command -v ip)" fs/sbin/ip; cp "$(readlink -f "$(command -v iptables-legac
 cp -r /usr/lib/x86_64-linux-gnu/xtables fs/usr/lib/x86_64-linux-gnu/
 cp "$target/release/culprit" checkout loads fs/bin/
 cp "$here/init" fs/init; cp "$here/scenario.sh" "$app/e2e/workloads/overhead.sh" fs/; chmod +x fs/init
-cp "$app/config/prices.example.toml" fs/prices.toml
+sed "s/^# memory_usd/memory_usd/" "$app/config/prices.example.toml" > fs/prices.toml
 echo fake-demo-token > fs/var/run/secrets/kubernetes.io/serviceaccount/token
 module() { # name destination; compressed since 24.04
   local f; f=$(find -L kernel/lib/modules -name "$1.ko" -o -name "$1.ko.zst" | head -1)

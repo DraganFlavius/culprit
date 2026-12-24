@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Compares every report with what the workloads say really happened."""
-import json, pathlib, re, sys
+import gzip, json, pathlib, re, sys
 
 log, out = open(sys.argv[1], errors="replace").read(), pathlib.Path(sys.argv[2])
 failed = 0
@@ -36,13 +36,21 @@ def number(text, key):
 
 # 1. Verdicts: three different causes at once, plus a healthy neighbour.
 base, inc, late = report("baseline"), report("incident"), report("late-start")
-check("healthy shop raises nothing", all(w["verdict"] == "normal" for w in base["workloads"]))
+ours = lambda name: name.startswith("shop/")  # on a real machine others run too
+check("healthy shop raises nothing", all(w["verdict"] == "normal" for w in base["workloads"] if ours(w["name"])))
 want = {"web-frontend": "suspicious_process", "checkout-api": "code_regression",
-        "reports-worker": "costly_traffic", "image-resizer": "normal"}
+        "reports-worker": "costly_traffic", "image-resizer": "normal", "search-api": "normal"}
 for r, when in ((inc, "incident"), (late, "agent started after the attacker")):
     for w, v in want.items():
         got = workload(r, f"shop/{w}")
         check(f"{when}: {w} is {v}", got["verdict"] == v, got["explanation"])
+busy = workload(inc, "shop/search-api")
+check("three times the requests are more work, not a regression", busy["cpu_usd_month"] > 2 * busy["baseline_usd_month"] and "same mix of functions" in busy["explanation"], busy["explanation"])
+if busy["verdict"] != "normal":
+    for r, when in ((base, "before"), (inc, "after")):
+        w = workload(r, "shop/search-api")
+        rates = {k: round(w[k]) for k in ("sent_per_second", "received_per_second")}
+        print("     ", when, rates, [(f["name"], round(f["usd_month"] / w["cpu_usd_month"], 2), round(f["error"], 2)) for f in w["functions"]])
 check("the guilty function is named", "verify_token" in workload(inc, "shop/checkout-api")["explanation"])
 sig = workload(report("signals"), "shop/image-resizer")
 why = " ".join(x for k in sig["risks"] for x in k["reasons"])
@@ -61,6 +69,10 @@ x = workload(report("exact-blocking"), "shop/checkout-api")
 f = next(f for f in x["functions"] if "verify_token" in f["name"])
 share, real = f["usd_month"] / x["cpu_usd_month"], number(truth("exact-blocking", "checkout"), "verify_token_share")
 check("function share is within its stated error", abs(share - real) <= max(1.5 * f["error"] * share, 0.02), f"{share:.3f} vs {real:.3f}")
+
+m = workload(report("memory"), "shop/image-resizer")
+check("memory is what the program holds, for as long as it does", 0.25 * 0.70 <= m["memory_gib"] <= 0.25 * 1.05, f"{m['memory_gib']:.3f} GiB of 0.25, held for most of the window")
+check("more memory is reported as such", m["verdict"] == "memory_growth", m["explanation"])
 
 # 3. Kubernetes Services: the virtual address must never set the price.
 for phase in ("service-new", "service-old", "service-udp"):
@@ -86,11 +98,11 @@ check("normal load: full detail inside budget", inc["quality"]["overhead"]["leve
       f"{inc['quality']['overhead']['probes_percent'] + inc['quality']['overhead']['daemon_percent']:.2f}% of node")
 
 # 6. Daemon and export.
-events = [json.loads(l) for l in (out / "daemon.log").read_text().splitlines()]
+events = [e for e in map(json.loads, (out / "daemon.log").read_text().splitlines()) if ours(e["workload"])]
 check("daemon stops cleanly", "### daemon exit 0" in log)
 check("daemon reports exactly one change: the attack", [(e["workload"], e["to"]) for e in events] == [("shop/web-frontend", "suspicious_process")], str([(e["workload"], e["to"]) for e in events]))
-batches = sorted((out / "rows").glob("*.jsonl"))
-load = lambda some: [json.loads(l) for b in some for l in b.read_text().splitlines()]
+batches = sorted((out / "rows").glob("*.gz"))
+load = lambda some: [json.loads(l) for b in some for l in gzip.decompress(b.read_bytes()).splitlines()]
 rows = load(b for b in batches if not b.stem.endswith(".functions"))
 funcs = load(b for b in batches if b.stem.endswith(".functions"))
 head = (out / "http-head.txt").read_text()
@@ -98,13 +110,13 @@ windows = len({r["time"] for r in rows})
 check("export survived the outage", int(re.search(r"refused=(\d+)", head)[1]) > 0 and windows >= 5, f"{windows} windows, {len(rows)} rows")
 hourly = float(re.search(r"^hourly_usd = ([\d.]+)", (pathlib.Path(__file__).parents[2] / "config/prices.example.toml").read_text(), re.M)[1])
 total = lambda rs, *fields: sum(r[f] for r in rs for f in fields)
-bill = {t: total([r for r in rows if r["time"] == t], "cpu_usd", "idle_usd") / (next(r["seconds"] for r in rows if r["time"] == t) / 3600 * hourly) for t in {r["time"] for r in rows}}
+bill = {t: total([r for r in rows if r["time"] == t], "cpu_usd", "memory_usd", "idle_usd") / (next(r["seconds"] for r in rows if r["time"] == t) / 3600 * hourly) for t in {r["time"] for r in rows}}
 check("every window adds up to the price of the node", all(abs(v - 1) < 1e-6 for v in bill.values()), f"{min(bill.values()):.9f} to {max(bill.values()):.9f}")
 named = [r for r in rows if not r["workload"].startswith("(culprit)") and not r["workload"].startswith("(small")]
 for field in ("cpu_usd", "net_usd"):
     a, b = total(named, field), total(funcs, field)
     check(f"functions add up to their workloads: {field}", a > 0 and abs(a - b) <= 1e-6 * a, f"{a:.6f} vs {b:.6f}")
-check("spool is empty afterwards", not list((out / "daemon" / "spool").glob("*.jsonl")))
+check("spool is empty afterwards", not list((out / "daemon" / "spool").glob("*.gz")))
 check("password travels in a header, not the URL", "secret" not in head.splitlines()[1] and "secret" in head)
 
 print(f"\n{'FAILED: ' + str(failed) if failed else 'all checks passed'}")

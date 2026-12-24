@@ -17,26 +17,26 @@ gcc -O2 -o loads e2e/workloads/loads.c
 sudo env "PATH=$PWD:$PWD/target/release:$PATH" PRICES=config/prices.example.toml sh e2e/workloads/overhead.sh
 ```
 
-Settings: 49 Hz CPU sampling, one stack per 64 KiB of traffic, 60-second windows.
+Settings: 49 CPU samples a second and core, one traffic sample per 64 KiB but at most 40 a second and core, 60-second windows.
 
 ## Results
 
-### GitHub-hosted runner, 23 December 2026
+### GitHub-hosted runner, 24 December 2026
 
-4 vCPUs, Linux 7.0, commit `3274bca`. Every pull request repeats this; the numbers are in the summary of its `end-to-end` job.
+4 vCPUs, Linux 7.0, commit `b9691b9`. Every pull request repeats this; the numbers are in the summary of its `end-to-end` job.
 
 | With the agent | Exact counting | With the 1% budget, 20 s into a flood |
 |---|---|---|
-| CPU loop, speed | 0.0% (−0.0 to +0.1) | +0.1% (−0.7 to +0.3) |
-| 10,000 requests/s, median latency, 31 µs without | +1.7% (−2.2 to +39.3) | −1.9% (−3.3 to +1.9) |
-| 10,000 requests/s, 99th percentile, 45 µs without | −0.4% (−6.4 to +12.4) | +2.2% (−13.1 to +10.5) |
-| Flood of 1.8 million sends/s, speed | **−6.9%** (−8.9 to −1.8) | +0.6% (−1.6 to +3.7) |
+| CPU loop, speed | −0.1% (−0.3 to +0.2) | 0.0% (−0.1 to +0.0) |
+| 10,000 requests/s, median latency, 33 µs without | +1.2% (−0.9 to +3.9) | −0.7% (−4.6 to +2.8) |
+| 10,000 requests/s, 99th percentile, 46 µs without | +7.1% (−1.8 to +22.9) | +1.1% (−9.1 to +8.0) |
+| Flood of 1.8 million sends/s, speed | **−3.5%** (−8.2 to −1.4) | −1.2% (−3.2 to +1.3) |
 
-Medians of eight pairs, with the range. Changes in latency are within the noise. The flood is the one load that clearly pays, until the budget makes the agent count less exactly.
+Medians of eight pairs, with the range. Every range for latency includes zero. The flood is the one load that clearly pays, until the budget makes the agent count less exactly.
 
-The agent itself used 0.03% to 0.15% of a 2-vCPU node under the normal load of the tests, and at most 49 MiB of memory.
+The agent itself used 0.04% to 0.12% of a 2-vCPU node under the normal load of the tests, and at most 85 MiB of memory with the helper that reads symbols, on a machine where everything a CI runner does is running. The buffer for samples adds 512 KiB per core in the kernel, 2 MiB at least.
 
-### Laptop, the same day
+### Laptop, 23 December 2026, an earlier version
 
 Intel Core i5-8350U, 8 threads, Windows 11 with WSL2 (Linux 6.18). Single pairs ranged from about −37% to +23%, so read these as an order of magnitude.
 

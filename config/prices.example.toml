@@ -4,6 +4,10 @@
 [node]
 label = "m7i.large, us-east-1, on-demand (example price)"
 hourly_usd = 0.1008   # what you really pay: spot, savings plan, negotiated
+# The part of it that pays for a GiB of memory. Compare two instance types with the
+# same CPUs: price difference / GiB difference. Without it CPU stands for the whole
+# price, and memory-heavy workloads look too cheap.
+# memory_usd_per_gib_hour = 0.004
 # cluster = "prod-eu"  # copied to exported rows; the zone is learned from Kubernetes
 
 # Anything public that no CIDR below matches. A private address that no CIDR
@@ -50,6 +54,9 @@ budget_percent = 1.0   # of the whole node; above it the agent sheds detail
 window_seconds = 60
 learn_windows = 60     # one hour before a workload is compared with its past
 confirm_windows = 3    # a cost change must last this long; an attack never waits
+accept_after_days = 7  # then a new level of cost is the normal one; 0 = never
+# java_names = false   # do not read the JVM's method tables; see docs/languages.md
+# copy_stacks = false  # do not copy the top of sampled stacks; needs frame pointers then
 
 [risk]
 # Workloads whose job is to look suspicious.
@@ -59,3 +66,7 @@ confirm_windows = 3    # a cost change must last this long; an attack never wait
 # url = "http://clickhouse.observability:8123"
 # table = "culprit.windows"
 # functions_table = "culprit.functions"   # leave out to export workloads only
+
+# [otlp]                # OpenTelemetry; headers from OTEL_EXPORTER_OTLP_HEADERS. See docs/export.md
+# url = "http://otel-collector.observability:4318"
+# functions = false     # costs per workload only

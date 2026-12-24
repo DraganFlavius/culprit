@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Names and zones from the Kubernetes API. Two small list calls, both answered
-//! from the API server's cache, and only pods of this node. If the API is down the
-//! agent keeps measuring and shows pod UIDs until it is back.
+//! Names and zones from the Kubernetes API, all answered from the API server's
+//! cache. Every agent lists the pods of its own node each minute, and all nodes
+//! when it starts and a few times a day. A node that joins later is looked up by
+//! the first of its addresses that shows up in traffic, so the load follows the
+//! peers of a node, not the size of the cluster. If the API is down the agent
+//! keeps measuring and shows pod UIDs until it is back.
 
 use std::{
+    cell::Cell,
     collections::HashMap,
     fs,
+    net::IpAddr,
     time::{Duration, Instant},
 };
 
@@ -13,10 +18,21 @@ use anyhow::{Context, Result};
 use reqwest::{blocking::Client, Certificate};
 use serde_json::Value;
 
+use crate::net::{contains, parse_cidr};
+
 const SA: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
 const REFRESH: Duration = Duration::from_secs(60);
 /// Lower bound between lookups caused by a pod we have not seen yet.
 const MIN_GAP: Duration = Duration::from_secs(5);
+/// A deleted node's range can be given to a new one elsewhere.
+const NODES_REFRESH: Duration = Duration::from_secs(6 * 3600);
+/// An address the cluster does not know is asked about again after this long.
+const STRANGER: Duration = Duration::from_secs(600);
+/// Addresses looked up after one window; the others wait for the next.
+const MAX_LOOKUPS: usize = 8;
+/// An API that did not answer is left alone for this long: waiting for it again
+/// and again would keep us from emptying the kernel's buffers.
+const PAUSE: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pod {
@@ -37,6 +53,11 @@ pub struct Cluster {
     /// Pods and containers the API did not know, and when we asked. Stops a stale cgroup from
     /// causing a request every few seconds for ever.
     absent: HashMap<String, Instant>,
+    /// Our own zone, and when all nodes were last listed.
+    zone: Option<String>,
+    listed: Option<Instant>,
+    strangers: HashMap<IpAddr, Instant>,
+    failed: Cell<Option<Instant>>,
     pub status: String,
 }
 
@@ -46,6 +67,13 @@ pub struct Zones {
     pub own: Option<String>,
     pub same: Vec<String>,
     pub cross: Vec<String>,
+}
+
+impl Zones {
+    fn contains(&self, ip: IpAddr) -> bool {
+        let mut ranges = self.same.iter().chain(&self.cross);
+        ranges.any(|c| parse_cidr(c).is_ok_and(|c| contains(c, ip)))
+    }
 }
 
 impl Cluster {
@@ -60,7 +88,7 @@ impl Cluster {
     fn open(node: String, host: &str, port: &str) -> Result<Self> {
         let ca = fs::read(format!("{SA}/ca.crt")).context("read service account CA")?;
         let http = Client::builder()
-            .timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(5))
             .tls_built_in_root_certs(false)
             .add_root_certificate(Certificate::from_pem(&ca)?)
             .build()?;
@@ -76,11 +104,26 @@ impl Cluster {
             pods: HashMap::new(),
             asked: None,
             absent: HashMap::new(),
+            zone: None,
+            listed: None,
+            strangers: HashMap::new(),
+            failed: Cell::new(None),
             status: String::new(),
         })
     }
 
     fn list(&self, path: &str, query: &[(&str, &str)]) -> Result<Vec<Value>> {
+        let failed = self.failed.get();
+        anyhow::ensure!(
+            failed.is_none_or(|t| t.elapsed() >= PAUSE),
+            "waiting after a failed request"
+        );
+        let answer = self.ask(path, query);
+        self.failed.set(answer.is_err().then(Instant::now));
+        answer
+    }
+
+    fn ask(&self, path: &str, query: &[(&str, &str)]) -> Result<Vec<Value>> {
         // Read every time: the kubelet rotates this token.
         let token = fs::read_to_string(format!("{SA}/token")).context("read token")?;
         let mut body: Value = self
@@ -98,8 +141,61 @@ impl Cluster {
         }
     }
 
-    pub fn zones(&self) -> Result<Zones> {
-        Ok(zones(&self.list("/api/v1/nodes", &[])?, &self.node))
+    /// Address ranges of all nodes, when they are due to be read again.
+    pub fn zones(&mut self) -> Option<Result<Zones>> {
+        if self.listed.is_some_and(|t| t.elapsed() < NODES_REFRESH) {
+            return None;
+        }
+        let nodes = match self.list("/api/v1/nodes", &[]) {
+            Ok(n) => n,
+            Err(e) => return Some(Err(e)),
+        };
+        self.listed = Some(Instant::now());
+        self.zone = own_zone(&nodes, &self.node);
+        Some(Ok(zones(&nodes, self.zone.as_deref())))
+    }
+
+    /// Whether we already asked about this address. Until then its traffic has no
+    /// price only because we have not looked.
+    pub fn asked_about(&self, ip: IpAddr) -> bool {
+        // Without a zone of our own no address can be placed, now or later.
+        self.strangers.contains_key(&ip) || (self.listed.is_some() && self.zone.is_none())
+    }
+
+    /// Ranges of the nodes that these unplaced addresses belong to.
+    pub fn locate(&mut self, addresses: impl Iterator<Item = IpAddr>) -> Result<Zones> {
+        self.strangers.retain(|_, t| t.elapsed() < STRANGER);
+        let mut found = Zones::default();
+        if self.zone.is_none() {
+            return Ok(found);
+        }
+        let mut asked = 0;
+        for ip in addresses {
+            if self.strangers.contains_key(&ip) || found.contains(ip) {
+                continue;
+            }
+            if asked == MAX_LOOKUPS {
+                break;
+            }
+            asked += 1;
+            self.strangers.insert(ip, Instant::now());
+            let pods = self.list(
+                "/api/v1/pods",
+                &[("fieldSelector", &format!("status.podIP={ip}"))],
+            )?;
+            let Some(node) = pods.iter().find_map(|p| text(p, "/spec/nodeName")) else {
+                continue;
+            };
+            let node = self.list(
+                "/api/v1/nodes",
+                &[("fieldSelector", &format!("metadata.name={node}"))],
+            )?;
+            let one = zones(&node, self.zone.as_deref());
+            found.same.extend(one.same);
+            found.cross.extend(one.cross);
+        }
+        found.own.clone_from(&self.zone);
+        Ok(found)
     }
 
     /// Refreshes when stale. Losing the API never drops names we already know.
@@ -189,24 +285,26 @@ fn owner(v: &Value) -> Option<String> {
     Some(short.unwrap_or(name).to_string())
 }
 
-fn zones(nodes: &[Value], me: &str) -> Zones {
-    let zone = |n: &Value| {
-        n["metadata"]["labels"]["topology.kubernetes.io/zone"]
-            .as_str()
-            .map(String::from)
-    };
-    let own = nodes
+fn zone_of(node: &Value) -> Option<&str> {
+    node["metadata"]["labels"]["topology.kubernetes.io/zone"].as_str()
+}
+
+fn own_zone(nodes: &[Value], me: &str) -> Option<String> {
+    let mine = nodes
         .iter()
-        .find(|n| text(n, "/metadata/name") == Some(me))
-        .and_then(zone);
+        .find(|n| text(n, "/metadata/name") == Some(me))?;
+    zone_of(mine).map(String::from)
+}
+
+fn zones(nodes: &[Value], own: Option<&str>) -> Zones {
     let mut z = Zones {
-        own: own.clone(),
+        own: own.map(String::from),
         ..Default::default()
     };
     let Some(own) = own else { return z };
     for n in nodes {
         // A node without a zone label stays unknown rather than guessed.
-        let Some(theirs) = zone(n) else { continue };
+        let Some(theirs) = zone_of(n) else { continue };
         let list = if theirs == own {
             &mut z.same
         } else {
@@ -273,9 +371,14 @@ mod tests {
             node("b", Some("eu-1b"), "10.244.1.0/24", "10.0.2.5"),
             node("c", None, "10.244.2.0/24", "10.0.3.5"),
         ];
-        let z = zones(&nodes, "a");
+        assert_eq!(own_zone(&nodes, "a").as_deref(), Some("eu-1a"));
+        assert_eq!(own_zone(&nodes, "c"), None);
+        assert_eq!(own_zone(&nodes, "gone"), None);
+        let z = zones(&nodes, Some("eu-1a"));
         assert_eq!(z.same, ["10.244.0.0/24", "10.0.1.5/32"]);
         assert_eq!(z.cross, ["10.244.1.0/24", "10.0.2.5/32"]);
-        assert_eq!(zones(&nodes, "c"), Zones::default());
+        assert_eq!(zones(&nodes, None), Zones::default());
+        assert!(z.contains("10.244.1.77".parse().unwrap()));
+        assert!(!z.contains("10.244.2.77".parse().unwrap()));
     }
 }

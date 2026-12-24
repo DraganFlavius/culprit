@@ -24,24 +24,33 @@ It is a trusted node component: with the access below, whoever controls the agen
 |---|---|
 | `BPF`, `PERFMON` | load probes, sample CPU |
 | `NET_ADMIN` | read the connection table; the agent never changes network settings |
-| `SYS_PTRACE`, `DAC_READ_SEARCH`, `CHECKPOINT_RESTORE` | read executables of other processes to name their functions |
+| `SYS_PTRACE`, `DAC_READ_SEARCH`, `CHECKPOINT_RESTORE` | read executables of other processes, `/tmp/perf-PID.map` files and a JVM's method tables, to name functions |
 | `hostPID`, `hostNetwork` | see the node's processes and address translations |
-| Kubernetes API: `list` pods and nodes | names and zones |
+| Kubernetes API: `list` pods and nodes | names and zones; pods of its own node, and single pods elsewhere by address |
 
 Not used: privileged mode, `CAP_SYS_ADMIN`, any write to the Kubernetes API, any listening port.
+
+**A container cannot stop the agent with a broken program.** Naming functions means reading files that belong to others.
+
+- Symbols and debug information are read by a separate process without capabilities. Its system calls are limited to reading what it is given; it cannot start programs, open connections or write files. It may use 256 MiB of memory and 10 seconds per file. If a file ends it, that file goes without source lines, or without names, and measuring continues. The agent's log names the file.
+- The other readers (Go's tables, frame tables, a JVM's structures, perf maps) are written in safe Rust, read with a limit on every size and loop, and are tested with inputs damaged at random.
 
 ## What it records
 
 | Recorded | Never read |
 |---|---|
 | workload, pod and program names | packet payloads, URLs, headers |
-| function names and source lines | function arguments, memory contents |
+| function names and source lines | the heap of any process |
 | byte counts per destination class | environment variables |
 | destination IP addresses and ports | contents of the files it reports as opened |
 | paths of a fixed list of sensitive files, when opened | command-line arguments |
+
+**Stacks.** To find out which function called which, every sample brings the top 2 KiB of the running thread's stack, and for some processes another 8 KiB, into the agent's memory. It can hold anything the program keeps in local variables. The agent uses only the return addresses in it; it never stores, logs or sends the rest, and the next samples overwrite it. `copy_stacks = false` under `[agent]` turns this off, at the price described in [docs/languages.md](docs/languages.md).
+
+Java is the one language whose names exist only in memory. For it the agent reads the JVM's own tables of compiled methods (class, method, file and line), never the heap or a stack, and never writes. `java_names = false` under `[agent]` turns that off.
 
 A destination IP address can be personal data under GDPR. It appears in `report.json`, `report.html` and in the text of a finding.
 
 ## Where it goes
 
-Reports stay in the state directory on the node. Data leaves the node only for the Kubernetes API server and, if configured, your ClickHouse. There is no telemetry.
+Reports stay in the state directory on the node. Data leaves the node only for the Kubernetes API server and, if configured, your ClickHouse or OpenTelemetry collector. There is no telemetry.

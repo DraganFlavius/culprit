@@ -1,0 +1,22 @@
+# What docs/export.md recommends, with files in place of Kafka or S3.
+extensions:
+  bearertokenauth: { token: secret }
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+        auth: { authenticator: bearertokenauth }
+        tls: { cert_file: /tls/server.pem, key_file: /tls/server.key }
+processors:
+  deltatocumulative: {}
+exporters:
+  file/metrics: { path: /out/metrics.jsonl }
+  file/logs: { path: /out/logs.jsonl }
+  prometheus: { endpoint: 0.0.0.0:9464, resource_to_telemetry_conversion: { enabled: true } }
+service:
+  extensions: [bearertokenauth]
+  pipelines:
+    metrics: { receivers: [otlp], exporters: [file/metrics] }
+    metrics/prometheus: { receivers: [otlp], processors: [deltatocumulative], exporters: [prometheus] }
+    logs: { receivers: [otlp], exporters: [file/logs] }

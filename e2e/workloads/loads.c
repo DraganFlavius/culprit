@@ -28,6 +28,7 @@ static inline __attribute__((always_inline)) uint64_t mix(uint64_t h, uint64_t n
 }
 __attribute__((noinline)) void resize_image(uint64_t n) { sink_value = mix(sink_value, n); __asm__ volatile(""); }
 __attribute__((noinline)) void render_page(uint64_t n) { sink_value = mix(sink_value, n); __asm__ volatile(""); }
+__attribute__((noinline)) void rank_results(uint64_t n) { sink_value = mix(sink_value, n); __asm__ volatile(""); }
 __attribute__((noinline)) void hash_nonce(uint64_t n) { sink_value = mix(sink_value, n); __asm__ volatile(""); }
 
 static uint64_t per_ms(void)
@@ -229,13 +230,28 @@ static void http_sink(double down, const char *dir)
 		if (now(CLOCK_MONOTONIC) - start < down) { dprintf(s, "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); refused++; }
 		else if (body) {
 			char *t = strstr(b, "insert_deduplication_token="), path[512]; t = t ? t + 27 : "none";
-			snprintf(path, sizeof path, "%s/%.*s.jsonl", dir, (int)strcspn(t, " &"), t);
+			snprintf(path, sizeof path, "%s/%.*s.gz", dir, (int)strcspn(t, " &"), t);
 			FILE *f = fopen(path, "w"); fwrite(body, 1, want, f); fclose(f);
 			f = fopen("/tmp/out/http-head.txt", "w"); fprintf(f, "refused=%d\n%.*s", refused, (int)(body - b), b); fclose(f);
 			dprintf(s, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
 		}
 		close(s);
 	}
+}
+
+// Answers requests of a fixed rate: some work, then a question to a database and
+// its answer. More requests are more of everything.
+static void api(double secs, const char *ip, double rate)
+{
+	const char *u = getenv("UNIT"); uint64_t work = (u ? strtoull(u, 0, 10) : per_ms()) * 2;
+	static char b[4096]; int s = dial(ip, 9002), one = 1; setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, 4);
+	double start = now(CLOCK_MONOTONIC), due = start; uint64_t n = 0;
+	for (; due - start < secs; due += 1 / rate, n++) {
+		double left = due - now(CLOCK_MONOTONIC); if (left > 0) usleep(left * 1e6);
+		rank_results(work);
+		if (!all(s, b, 1024, 1) || !all(s, b, 4096, 0)) exit(1);
+	}
+	printf("truth api requests=%lu secs=%.2f\n", n, now(CLOCK_MONOTONIC) - start);
 }
 
 int main(int c, char **v)
@@ -246,11 +262,17 @@ int main(int c, char **v)
 	if (!strcmp(role, "resizer")) duty(resize_image, 15, 100, secs);
 	else if (!strcmp(role, "frontend")) duty(render_page, 3, 100, secs);
 	else if (!strcmp(role, "sink")) sink();
+	else if (!strcmp(role, "hold")) { // so many MiB, really used
+		size_t n = (size_t)atoi(v[3]) << 20; char *p = malloc(n);
+		if (!p) return 1;
+		memset(p, 1, n); sleep(secs); sink_value = p[n - 1];
+	}
 	else if (!strcmp(role, "slow-sink")) slow_sink(9001);
 	else if (!strcmp(role, "nb-writer")) nb_writer(secs, v[3], atoi(v[4]));
 	else if (!strcmp(role, "udp")) udp(v[3], 9000);
 	else if (!strcmp(role, "sendfile")) send_file(secs, v[3]);
 	else if (!strcmp(role, "rpc-server")) rpc_server(9002);
+	else if (!strcmp(role, "api")) api(secs, v[3], atof(v[4]));
 	else if (!strcmp(role, "rpc-bench")) rpc_bench(secs, v[3], atof(v[4]));
 	else if (!strcmp(role, "server")) server();
 	else if (!strcmp(role, "clients")) clients(secs);

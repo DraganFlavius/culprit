@@ -30,10 +30,10 @@ printf 'int pause(void);int main(){for(;;)pause();}' | gcc -static -x c -O2 -o p
 "$here/image.py" kfs/images/shop.tar docker.io/library/shop:1 /bin/env "$(command -v busybox)=/bin/busybox" loads=/bin/loads checkout=/bin/checkout
 if [ -n "${AGENT_IMAGE:-}" ]; then cp "$AGENT_IMAGE" kfs/images/agent.tar
 else "$here/image.py" kfs/images/agent.tar docker.io/library/culprit:e2e /culprit "$target/release/culprit"; fi
-cp "$here/shop.yaml" kfs/k8s/; cp "$here/node.sh" kfs/init; chmod +x kfs/init
+cp "$here"/{shop,newcomer}.yaml kfs/k8s/; cp "$here/node.sh" kfs/init; chmod +x kfs/init
 # An emulated CPU is many times slower, so the budget is raised to test accuracy;
 # e2e/vm tests the governor. Prices only: no CIDR for the cluster's zones, the agent must learn them.
-sed -e 's/^cidrs = \["10.0.*/cidrs = []/; s/^window_seconds.*/window_seconds = 30/; s/^learn_windows.*/learn_windows = 2/; s/^budget_percent.*/budget_percent = 15.0/' "$app/config/prices.example.toml" > prices.toml
+sed -e 's/^cidrs = \["10.0.*/cidrs = []/; s/^window_seconds.*/window_seconds = 30/; s/^learn_windows.*/learn_windows = 2/; s/^budget_percent.*/budget_percent = 15.0/; s/^# memory_usd/memory_usd/' "$app/config/prices.example.toml" > prices.toml
 # node-b is only an object, so keep the DaemonSet off it.
 helm template culprit "$app/deploy/helm/culprit" --namespace culprit --set-file config=prices.toml \
   --set image.repository=culprit --set image.tag=e2e --set 'nodeSelector.kubernetes\.io/hostname=node-a' > kfs/k8s/culprit.yaml

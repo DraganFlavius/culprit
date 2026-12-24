@@ -26,7 +26,7 @@ sudo target/release/culprit report --prices prices.toml --seconds 60 --out befor
 sudo target/release/culprit report --prices prices.toml --seconds 60 --baseline before/report.json --out after
 ```
 
-`report` looks once and writes `report.json` and `report.html`. `daemon` repeats every window, learns each workload's normal, prints changes as JSON lines and can export to your own ClickHouse.
+`report` looks once and writes `report.json` and `report.html`. `daemon` repeats every window, learns each workload's normal, prints changes as JSON lines and can export to your own ClickHouse or OpenTelemetry collector, and through it to Prometheus, Kafka, S3 and others ([docs/export.md](docs/export.md)).
 
 On Kubernetes, with the image built from the `Dockerfile` and pushed to your registry:
 
@@ -42,6 +42,7 @@ It needs neither privileged mode nor `CAP_SYS_ADMIN`, and refuses to start witho
 | Number | Source | Accuracy |
 |---|---|---|
 | CPU per workload | cgroup v2 accounting | exact |
+| Memory per workload | cgroup v2, working set read every 5 s | average of what was read |
 | TCP bytes per workload and zone | what the kernel accepted, per socket | exact at socket level |
 | Zone of a Kubernetes Service | the pod that NAT chose, not the virtual address | exact |
 | CPU and network per function | samples split the exact totals | sampled, error shown |
@@ -50,23 +51,34 @@ It needs neither privileged mode nor `CAP_SYS_ADMIN`, and refuses to start witho
 
 Every report also states what the agent itself cost and what it lost. More in [docs/pricing.md](docs/pricing.md), [docs/architecture.md](docs/architecture.md) and [docs/overhead.md](docs/overhead.md).
 
+## Languages
+
+| Language | What you must do for costs per function |
+|---|---|
+| Go 1.16+, Java 8+ | nothing |
+| C, C++, Rust | keep the symbol table; frame pointers are not needed |
+| Node | `NODE_OPTIONS=--perf-basic-prof` |
+| Python 3.12+ | `PYTHONPERFSUPPORT=1` |
+| .NET 8+ | `DOTNET_PerfMapEnabled=3` |
+
+How it works, what each setting costs, and what to do when a name is missing: [docs/languages.md](docs/languages.md).
+
 ## Known limits
 
-- Tested end to end on x86_64 with stock Ubuntu kernels 5.15 and 6.8. On ARM, CI only checks that the agent loads and measures, on Linux 7.0. Needs 5.15 or later with BTF and cgroup v2; on ARM, 6.0 or later.
-- Functions need symbols and frame pointers. Stripped binaries, including most released Go ones, show as `[unresolved]`; so do Python, Java and Node for now. Their cost per workload is still exact.
-- CPU stands for the whole price of a node; memory is not priced separately, so memory-heavy workloads look too cheap.
+- Tested end to end on x86_64 with stock Ubuntu kernels 5.15 and 6.8, and on x86 and ARM with Linux 7.0. The Kubernetes test runs on x86 only. Needs 5.15 or later with BTF and cgroup v2; on ARM, 6.0 or later.
+- Ruby and PHP code is not split into functions yet, and Node, Python and .NET need the setting above. The cost per workload is exact in every language.
+- Memory is priced per workload, not per function, and only when your price sheet says what a GiB costs. Without that, CPU stands for the whole price of a node.
 - NAT gateways, load balancers and the import of cloud invoices are not modelled.
 - Bytes exclude TCP/IP headers and retransmits. Received UDP is not counted. A socket's last bytes, up to 64 KiB, are reported when it next moves data or closes: late, not lost.
 - Service resolution follows kernel NAT (kube-proxy iptables and nftables). IPVS is picked up from the connection table with a delay; Cilium's own load balancing is untested.
-- Zones are learned when the agent starts; nodes added later need a restart, or their CIDR in the price sheet.
-- Export goes to ClickHouse only; no Kafka or S3 yet.
-- The baseline is an average of the learning period, so a strong daily rhythm can look like a regression. Learn over a full day where that matters.
-- Sensitive files are matched by absolute path, so a relative path or symlink evades that one signal.
+- A node that joins later is recognised by the first traffic to one of its pods, within a minute; what was sent until then is listed as `unknown-zone`.
+- More traffic with the same mix of functions is taken for more work, not a regression. A workload without traffic gives no such hint: if its work has a daily rhythm, learn over a full day.
+- Sensitive files are matched by absolute path, so a relative path or symlink evades that one signal. The type of a loaded eBPF program is read from the caller's memory, so a process that swaps it at the right moment evades that one.
 - An idle core still costs money: a cheaper function lowers the bill only when requests or node count go down.
 
 ## Open core
 
-Everything in this repository is open source and complete on its own: the probes, the agent, the baseline and the verdicts, reports, the ClickHouse export and the Helm chart. **What is open here stays open.** The agent has no licence key, no telemetry and no feature that asks for a paid product.
+Everything in this repository is open source and complete on its own: the probes, the agent, the baseline and the verdicts, reports, the exports and the Helm chart. **What is open here stays open.** The agent has no licence key, no telemetry and no feature that asks for a paid product.
 
 Commercial additions, if any, will be separate products that read the exported data: many clusters in one place, reconciliation with cloud invoices, audit reports.
 

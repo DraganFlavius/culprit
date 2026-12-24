@@ -33,9 +33,10 @@ impl Tracker {
             let s = self.states.entry(w.name.clone()).or_default();
             let open = s.open.unwrap_or(Verdict::Normal);
             let seen = w.verdict;
-            // Traffic that was not counted exactly cannot close a traffic finding.
-            let blind =
-                open == Verdict::CostlyTraffic && seen == Verdict::Normal && !w.traffic_exact;
+            // Traffic that was not counted exactly cannot close a traffic finding,
+            // and a question left open closes none.
+            let uncounted = open == Verdict::CostlyTraffic && !w.traffic_exact;
+            let blind = seen == Verdict::Normal && (uncounted || w.undecided);
             if seen == open || blind {
                 s.pending = None;
                 w.verdict = open;
@@ -75,17 +76,21 @@ mod tests {
         CodeRegression as Code, CostlyTraffic as Traffic, Normal, SuspiciousProcess as Attack,
     };
 
+    fn one(v: Verdict, exact: bool) -> Report {
+        serde_json::from_value(serde_json::json!({
+            "node": "n", "node_usd_month": 1.0, "vcpus": 1, "seconds": 60.0, "hz": 49, "idle_cores": 0.0,
+            "idle_usd_month": 0.0, "agent_cores": 0.0, "agent_usd_month": 0.0, "net_usd_month": 0.0,
+            "workloads": [{ "name": "w", "cores": 0.0, "cpu_usd_month": 0.0, "net_usd_month": 0.0,
+                "traffic_exact": exact, "usd_month": 0.0, "baseline_usd_month": null, "verdict": v, "explanation": "",
+                "functions": [], "traffic": [], "risks": [], "known_exes": [], "known_peers": [] }]
+        }))
+        .unwrap()
+    }
+
     fn feed(seen: &[(Verdict, bool)]) -> (Vec<Verdict>, Vec<(Verdict, Verdict)>) {
         let (mut t, mut shown, mut events) = (Tracker::default(), vec![], vec![]);
         for (v, exact) in seen {
-            let mut r: Report = serde_json::from_value(serde_json::json!({
-                "node": "n", "node_usd_month": 1.0, "vcpus": 1, "seconds": 60.0, "hz": 49, "idle_cores": 0.0,
-                "idle_usd_month": 0.0, "agent_cores": 0.0, "agent_usd_month": 0.0, "net_usd_month": 0.0,
-                "workloads": [{ "name": "w", "cores": 0.0, "cpu_usd_month": 0.0, "net_usd_month": 0.0,
-                    "traffic_exact": exact, "usd_month": 0.0, "baseline_usd_month": null, "verdict": v, "explanation": "",
-                    "functions": [], "traffic": [], "risks": [], "known_exes": [], "known_peers": [] }]
-            }))
-            .unwrap();
+            let mut r = one(*v, *exact);
             events.extend(t.settle(&mut r, 3).into_iter().map(|c| (c.from, c.to)));
             shown.push(r.workloads[0].verdict);
         }
@@ -125,5 +130,21 @@ mod tests {
         let (shown, events) = feed(&seen);
         assert_eq!(shown.last(), Some(&Traffic));
         assert_eq!(events, [(Normal, Traffic)]);
+    }
+
+    #[test]
+    fn an_open_question_closes_nothing() {
+        let mut t = Tracker::default();
+        let window = |t: &mut Tracker, verdict, undecided| {
+            let mut r = one(verdict, true);
+            r.workloads[0].undecided = undecided;
+            t.settle(&mut r, 3).len()
+        };
+        let all: usize = (0..3).map(|_| window(&mut t, Code, false)).sum();
+        assert_eq!(all, 1);
+        let all: usize = (0..9).map(|_| window(&mut t, Normal, true)).sum();
+        assert_eq!(all, 0, "still open");
+        let all: usize = (0..3).map(|_| window(&mut t, Normal, false)).sum();
+        assert_eq!(all, 1, "over");
     }
 }

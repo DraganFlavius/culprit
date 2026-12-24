@@ -10,9 +10,11 @@ use std::{
     net::{IpAddr, Ipv4Addr},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 use anyhow::Result;
+use culprit_abi as abi;
 
 use crate::{
     cgroup_path::parse_cgroup_path,
@@ -20,8 +22,10 @@ use crate::{
     k8s::Cluster,
     net::address,
     probes::{cgroup_root, Probes, SignalKind},
-    symbols::{Function, Symbols},
+    symbols::{native::is_ours, Function, Registers, Snapshot, Symbols},
 };
+
+pub const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
 /// `weight` compensates for skipped samples; `seen` is what the error depends on.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -31,9 +35,9 @@ pub struct Hits {
 }
 
 impl Hits {
-    fn add(&mut self, seen: u64, one_in: u32) {
-        self.seen += seen;
-        self.weight += seen * u64::from(one_in);
+    fn add(&mut self, weight: u64) {
+        self.seen += 1;
+        self.weight += weight;
     }
 }
 
@@ -55,6 +59,8 @@ pub struct Workload {
     pub name: String,
     pub pods: BTreeSet<String>,
     pub cpu_seconds: f64,
+    /// Average over the window, without file cache the kernel can take back.
+    pub memory_gib: f64,
     pub samples: u64,
     pub processes: BTreeMap<u32, Process>,
     /// class -> (tx, rx) bytes
@@ -62,6 +68,8 @@ pub struct Workload {
     /// Sampled detail: one stack per 64 KiB, weighted by the bytes it stands for.
     pub traffic_by_function: HashMap<(u16, Function), Hits>,
     pub traffic_by_peer: HashMap<(u16, String), u64>,
+    /// Some of it had no price only because its destination had not been looked up.
+    pub unsettled: bool,
 }
 
 /// What a process has done since it started. Outlives the window: a stolen token
@@ -79,6 +87,8 @@ struct Evidence {
 pub struct Collector {
     cgroups: HashMap<u64, PathBuf>,
     cpu_last: HashMap<u64, u64>,
+    memory_at: Instant,
+    memory_seconds: f64,
     window: HashMap<u64, Workload>,
     evidence: HashMap<u32, Evidence>,
     symbols: Symbols,
@@ -86,16 +96,44 @@ pub struct Collector {
 }
 
 /// A pod's own cgroup, outside its containers: the container runtime's helpers.
-pub const POD_RUNTIME: &str = "(pod)";
+const POD_RUNTIME: &str = "(pod)";
+/// Kernel threads, and whatever else is in no service and no container.
+const HOST: &str = "(host)";
+
+/// Whether a workload is part of the machine, not somebody's application: it gets
+/// busy with every container that starts, and nobody can roll it back.
+pub fn is_system(workload: &str) -> bool {
+    workload == HOST || starts_containers(workload)
+}
+
+pub fn starts_containers(workload: &str) -> bool {
+    const SERVICES: [&str; 10] = [
+        "containerd",
+        "docker",
+        "crio",
+        "cri-docker",
+        "kubelet",
+        "k3s",
+        "k3s-agent",
+        "rke2-server",
+        "rke2-agent",
+        "k0sworker",
+    ];
+    let last = workload.rsplit('/').next().unwrap_or(workload);
+    let service = |s: &str| SERVICES.contains(&s) && !workload.starts_with("kubepods");
+    last == POD_RUNTIME || last.strip_suffix(".service").is_some_and(service)
+}
 
 impl Collector {
-    pub fn new(cluster: Option<Cluster>) -> Self {
+    pub fn new(cluster: Option<Cluster>, java_names: bool) -> Self {
         let mut c = Self {
             cgroups: HashMap::new(),
             cpu_last: HashMap::new(),
+            memory_at: Instant::now(),
+            memory_seconds: 0.0,
             window: HashMap::new(),
             evidence: HashMap::new(),
-            symbols: Symbols::new(),
+            symbols: Symbols::new(java_names),
             cluster,
         };
         c.scan_cgroups();
@@ -133,10 +171,11 @@ impl Collector {
         })
     }
 
-    /// Rare events. Called often, so short-lived processes are still identifiable.
-    pub fn on_signals(&mut self, probes: &mut Probes) {
+    /// Takes in events and samples. Called often, so short-lived processes are
+    /// still there to be identified.
+    pub fn poll(&mut self, probes: &mut Probes) {
         for s in probes.poll_signals() {
-            if s.tgid == std::process::id() {
+            if is_ours(s.tgid) {
                 continue;
             }
             match s.kind {
@@ -166,56 +205,92 @@ impl Collector {
                 SignalKind::BpfLoad => self.evidence(s.tgid, s.cgroup).bpf_loads += 1,
             }
         }
+        let mut deeper = HashMap::new();
+        probes.poll_samples(|head, calls, stack| {
+            if let Some(at) = self.sample(head, calls, stack) {
+                deeper.insert(head.tgid, at);
+            }
+        });
+        for (tgid, at) in deeper {
+            probes.look_deeper(tgid, at);
+        }
+    }
+
+    /// Returns where another piece of the stack would have led to the owner.
+    fn sample(&mut self, s: &abi::SampleHead, calls: &[u64], stack: [&[u8]; 2]) -> Option<u32> {
+        let ours = is_ours(s.tgid);
+        // The helper is part of the agent.
+        let tgid = if ours { std::process::id() } else { s.tgid };
+        let mut deeper = None;
+        let from = s.sp.wrapping_sub(abi::SAMPLE_BELOW.into());
+        let f = if calls.is_empty() && stack[0].is_empty() {
+            Function::group("kernel")
+        } else if ours {
+            Function::group("culprit") // no report shows what we do
+        } else {
+            let exe = self.evidence(tgid, s.cgroup).exe.clone();
+            let thread = s.thread.split(|c| *c == 0).next();
+            let seen = Snapshot {
+                registers: Registers {
+                    ip: s.ip,
+                    sp: s.sp,
+                    fp: s.fp,
+                    lr: s.lr,
+                },
+                stack: [
+                    (from, stack[0]),
+                    (from.wrapping_add(s.more_at.into()), stack[1]),
+                ],
+                chain: calls,
+                thread: thread
+                    .and_then(|t| std::str::from_utf8(t).ok())
+                    .unwrap_or(""),
+                ..Default::default()
+            };
+            let owner = self.symbols.owner(tgid, &exe, &seen);
+            deeper = owner.missed.and_then(|at| {
+                let at = u32::try_from(at.checked_sub(from)?).ok()?;
+                // Right behind the first piece if that covers it, so that several
+                // paths through one process agree; else from its page on.
+                let near = abi::SAMPLE_STACK + abi::SAMPLE_MORE - 1024;
+                let at = if at < near {
+                    abi::SAMPLE_STACK
+                } else {
+                    at & !4095
+                };
+                (at != s.more_at).then_some(at)
+            });
+            owner.function
+        };
+        let w = self.window.entry(s.cgroup).or_default();
+        if s.kind == abi::SAMPLE_CPU {
+            w.samples += s.weight;
+            let p = w.processes.entry(tgid).or_default();
+            p.samples += s.weight;
+            p.functions.entry(f).or_default().add(s.weight);
+            return deeper;
+        }
+        let peer = match s.peer_port {
+            0 => address(&s.peer).to_string(),
+            p => std::net::SocketAddr::new(address(&s.peer), p).to_string(),
+        };
+        let h = w.traffic_by_function.entry((s.class_id, f)).or_default();
+        h.add(s.weight);
+        *w.traffic_by_peer.entry((s.class_id, peer)).or_default() += s.weight;
+        deeper
     }
 
     /// Takes one closed epoch out of the kernel.
     pub fn flush(&mut self, probes: &mut Probes, cfg: &Config) -> Result<()> {
-        self.on_signals(probes);
-        // Both are constant within an epoch.
-        let one_in = probes.knobs().cpu_one_in;
-        let stack_every = u64::from(probes.knobs().stack_every.max(1));
+        self.poll(probes);
+        self.symbols.new_round();
         let d = probes.drain()?;
-        let empty = Vec::new();
 
-        for (key, n) in &d.cpu {
-            let exe = self.evidence(key.tgid, key.cgroup).exe.clone();
-            let f = if key.ustack < 0 {
-                Function {
-                    name: "[kernel]".into(),
-                    location: None,
-                }
-            } else {
-                let stack = d.stacks.get(&key.ustack).unwrap_or(&empty);
-                self.symbols.owner(key.tgid, &exe, stack)
-            };
-            let w = self.window.entry(key.cgroup).or_default();
-            w.samples += n * u64::from(one_in);
-            let p = w.processes.entry(key.tgid).or_default();
-            p.samples += n * u64::from(one_in);
-            p.functions.entry(f).or_default().add(*n, one_in);
-        }
         for (key, v) in &d.net {
             let w = self.window.entry(key.cgroup).or_default();
             let t = w.traffic.entry(key.class_id).or_default();
             t.0 += v.tx;
             t.1 += v.rx;
-        }
-        for (key, bytes) in &d.flows {
-            let exe = self.evidence(key.tgid, key.cgroup).exe.clone();
-            let mut stack = d.stacks.get(&key.ustack).unwrap_or(&empty).clone();
-            if key.caller != 0 && self.symbols.is_app(key.tgid, &exe, key.caller) {
-                stack.insert(1.min(stack.len()), key.caller);
-            }
-            let f = self.symbols.owner(key.tgid, &exe, &stack);
-            let peer = match key.peer_port {
-                0 => address(&key.peer).to_string(),
-                p => std::net::SocketAddr::new(address(&key.peer), p).to_string(),
-            };
-            let w = self.window.entry(key.cgroup).or_default();
-            let h = w.traffic_by_function.entry((key.class_id, f)).or_default();
-            h.weight += bytes;
-            h.seen += bytes.div_ceil(stack_every);
-            *w.traffic_by_peer.entry((key.class_id, peer)).or_default() += bytes;
         }
         let loopback = cfg.class_id(LOOPBACK);
         for (key, n) in &d.conns {
@@ -230,10 +305,12 @@ impl Collector {
         }
         self.scan_cgroups();
         self.account_cpu();
+        if cfg.node.memory_usd_per_gib_hour > 0.0 {
+            self.account_memory();
+        }
         Ok(())
     }
 
-    /// cpu.stat is hierarchical: subtract children so nothing counts twice.
     fn account_cpu(&mut self) {
         let mut spent: HashMap<&Path, u64> = HashMap::new();
         let mut now = HashMap::new();
@@ -244,21 +321,27 @@ impl Collector {
                 now.insert(*id, total);
             }
         }
-        let mut children: HashMap<&Path, u64> = HashMap::new();
-        for (path, usec) in &spent {
-            if let Some(parent) = path.parent() {
-                *children.entry(parent).or_default() += usec;
-            }
-        }
-        for (id, path) in &self.cgroups {
-            let own = spent.get(path.as_path()).map_or(0, |s| {
-                s.saturating_sub(children.get(path.as_path()).copied().unwrap_or(0))
-            });
-            if own > 0 {
-                self.window.entry(*id).or_default().cpu_seconds += own as f64 / 1e6;
-            }
+        for (id, usec) in own(&self.cgroups, &spent) {
+            self.window.entry(id).or_default().cpu_seconds += usec as f64 / 1e6;
         }
         self.cpu_last = now;
+    }
+
+    /// Looks at every visit and weighs by the time since the last one, so what came
+    /// or went in between counts for as long as it was there.
+    fn account_memory(&mut self) {
+        let seconds = self.memory_at.elapsed().as_secs_f64();
+        self.memory_at = Instant::now();
+        self.memory_seconds += seconds;
+        let used: HashMap<&Path, u64> = self
+            .cgroups
+            .values()
+            .filter_map(|p| Some((p.as_path(), working_set(p)?)))
+            .collect();
+        for (id, bytes) in own(&self.cgroups, &used) {
+            // GiB-seconds until the window closes.
+            self.window.entry(id).or_default().memory_gib += bytes as f64 / GIB * seconds;
+        }
     }
 
     /// Closes the window: names the workloads, attaches evidence, merges replicas.
@@ -279,7 +362,9 @@ impl Collector {
             c.refresh(false);
         }
         let mut merged: BTreeMap<String, Workload> = BTreeMap::new();
-        for (id, w) in std::mem::take(&mut self.window) {
+        let seconds = std::mem::take(&mut self.memory_seconds).max(f64::MIN_POSITIVE);
+        for (id, mut w) in std::mem::take(&mut self.window) {
+            w.memory_gib /= seconds;
             let (name, pod) = self.name(id);
             let m = merged.entry(name.clone()).or_insert_with(|| Workload {
                 name,
@@ -304,7 +389,7 @@ impl Collector {
             let host = rel.as_os_str().is_empty();
             return (
                 if host {
-                    "(host)".into()
+                    HOST.into()
                 } else {
                     rel.to_string_lossy().into_owned()
                 },
@@ -353,13 +438,19 @@ impl Collector {
         }
     }
 
+    pub fn cluster(&mut self) -> Option<&mut Cluster> {
+        self.cluster.as_mut()
+    }
+
     pub fn cluster_status(&self) -> Option<&str> {
         self.cluster.as_ref().map(|c| c.status.as_str())
     }
 }
 
 fn merge(into: &mut Workload, w: Workload) {
+    into.unsettled |= w.unsettled;
     into.cpu_seconds += w.cpu_seconds;
+    into.memory_gib += w.memory_gib;
     into.samples += w.samples;
     into.processes.extend(w.processes); // pids are unique on a node
     for (c, (tx, rx)) in w.traffic {
@@ -420,6 +511,42 @@ fn usage_usec(cgroup: &Path) -> Option<u64> {
         .ok()
 }
 
+/// Memory a cgroup and its children really need, as the kubelet counts it: file
+/// cache that was not used lately can go at any time and costs nobody anything.
+fn working_set(cgroup: &Path) -> Option<u64> {
+    let used: u64 = fs::read_to_string(cgroup.join("memory.current"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    let stat = fs::read_to_string(cgroup.join("memory.stat")).ok()?;
+    let cache = stat
+        .lines()
+        .find_map(|l| l.strip_prefix("inactive_file "))
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or(0);
+    Some(used.saturating_sub(cache))
+}
+
+/// Accounting in cgroups is hierarchical: takes out the children, so that nothing
+/// counts twice.
+fn own(cgroups: &HashMap<u64, PathBuf>, total: &HashMap<&Path, u64>) -> Vec<(u64, u64)> {
+    let mut children: HashMap<&Path, u64> = HashMap::new();
+    for (path, n) in total {
+        if let Some(parent) = path.parent() {
+            *children.entry(parent).or_default() += n;
+        }
+    }
+    cgroups
+        .iter()
+        .filter_map(|(id, path)| {
+            let below = children.get(path.as_path()).copied().unwrap_or(0);
+            let own = total.get(path.as_path())?.saturating_sub(below);
+            (own > 0).then_some((*id, own))
+        })
+        .collect()
+}
+
 fn exe_of(tgid: u32) -> String {
     fs::read_link(format!("/proc/{tgid}/exe"))
         .map(|p| p.to_string_lossy().into_owned())
@@ -438,8 +565,19 @@ mod tests {
     }
 
     #[test]
+    fn what_children_use_is_not_counted_again() {
+        let p = |s: &str| PathBuf::from(s);
+        let cgroups = HashMap::from([(1, p("/c")), (2, p("/c/pod")), (3, p("/c/pod/a"))]);
+        let paths = [(p("/c"), 100), (p("/c/pod"), 90), (p("/c/pod/a"), 90)];
+        let total = paths.iter().map(|(p, n)| (p.as_path(), *n)).collect();
+        let mut v = own(&cgroups, &total);
+        v.sort_unstable();
+        assert_eq!(v, [(1, 10), (3, 90)]);
+    }
+
+    #[test]
     fn a_moved_process_is_judged_once_and_billed_twice() {
-        let mut c = Collector::new(None);
+        let mut c = Collector::new(None, true);
         let (host, pod) = (u64::MAX, u64::MAX - 1);
         let me = std::process::id();
         let p = Process {
@@ -476,7 +614,7 @@ mod tests {
 
     #[test]
     fn evidence_survives_the_window_but_freshness_does_not() {
-        let mut c = Collector::new(None);
+        let mut c = Collector::new(None, true);
         let me = std::process::id();
         let e = Evidence {
             cgroup: 1,

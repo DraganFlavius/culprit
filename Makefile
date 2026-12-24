@@ -15,7 +15,7 @@ check: chart
 
 chart: ## must render, and must refuse to install without prices
 	helm lint --strict $(CHART) --set-file config=$(PRICES)
-	helm template t $(CHART) --set-file config=$(PRICES) --set clickhouse.secretName=ch > /dev/null
+	helm template t $(CHART) --set-file config=$(PRICES) --set clickhouse.secretName=ch,otlp.secretName=otel > /dev/null
 	! helm template t $(CHART) > /dev/null 2>&1
 
 image:

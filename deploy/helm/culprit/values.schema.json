@@ -21,6 +21,11 @@
       "additionalProperties": false,
       "properties": { "secretName": { "type": "string" }, "secretKey": { "type": "string" } }
     },
+    "otlp": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": { "secretName": { "type": "string" }, "secretKey": { "type": "string" } }
+    },
     "stateDir": { "type": "string", "pattern": "^/." },
     "resources": { "type": "object" },
     "priorityClassName": { "type": "string" },

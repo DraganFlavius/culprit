@@ -7,7 +7,7 @@ use std::{net::IpAddr, path::Path};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use crate::net::{octets, parse_cidr};
+use crate::net::{contains, parse_cidr};
 
 /// Private ranges. Inside them an address nobody declared is *unknown*, never
 /// "internet": a wrong price is worse than a missing one.
@@ -35,6 +35,8 @@ pub struct Config {
     pub risk: Risk,
     #[serde(default)]
     pub clickhouse: Option<ClickHouse>,
+    #[serde(default)]
+    pub otlp: Option<Otlp>,
     /// (class, CIDR) learned from the cluster at run time.
     #[serde(skip)]
     learned: Vec<(u16, String)>,
@@ -45,6 +47,10 @@ pub struct Config {
 pub struct Node {
     /// What this node really costs per hour (spot, savings plan or on-demand).
     pub hourly_usd: f64,
+    /// The part of `hourly_usd` that pays for one GiB of memory. Zero: CPU stands
+    /// for the whole price.
+    #[serde(default)]
+    pub memory_usd_per_gib_hour: f64,
     pub label: String,
     /// Copied to every exported row. The zone is learned from Kubernetes.
     #[serde(default)]
@@ -91,6 +97,14 @@ pub struct Agent {
     pub learn_windows: u32,
     /// Consecutive windows a cost change must last before it is reported.
     pub confirm_windows: u32,
+    /// After so many days at another level, that level is normal. Zero: never.
+    pub accept_after_days: u32,
+    /// Read the method tables in a JVM's memory. Without them Java functions
+    /// have no names; everything else about a Java workload stays the same.
+    pub java_names: bool,
+    /// Bring the top of a sampled thread's stack along to find callers. Without
+    /// it only code with frame pointers is attributed correctly.
+    pub copy_stacks: bool,
 }
 
 impl Default for Agent {
@@ -101,6 +115,9 @@ impl Default for Agent {
             window_seconds: 60,
             learn_windows: 60,
             confirm_windows: 3,
+            accept_after_days: 7,
+            java_names: true,
+            copy_stacks: true,
         }
     }
 }
@@ -119,6 +136,27 @@ pub struct ClickHouse {
     pub user: String,
     #[serde(default = "default_spool")]
     pub spool_mib: u64,
+    /// Certificates to trust besides the public ones, as PEM.
+    #[serde(default)]
+    pub ca: String,
+}
+
+/// Secrets come from OTEL_EXPORTER_OTLP_HEADERS, never from this file.
+#[derive(Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Otlp {
+    /// Without "/v1/metrics" at the end.
+    pub url: String,
+    /// Many functions make many series. Costs per workload are always sent.
+    #[serde(default = "yes")]
+    pub functions: bool,
+    #[serde(default = "default_spool")]
+    pub spool_mib: u64,
+    #[serde(default)]
+    pub ca: String,
+}
+fn yes() -> bool {
+    true
 }
 fn default_user() -> String {
     "default".into()
@@ -184,6 +222,7 @@ impl Config {
             c.internet.tx_usd_per_gb,
             c.internet.rx_usd_per_gb,
             c.node.hourly_usd,
+            c.node.memory_usd_per_gib_hour,
         ];
         rates.extend(
             c.declared
@@ -203,6 +242,14 @@ impl Config {
             c.agent.budget_percent > 0.0 && c.agent.budget_percent <= 100.0,
             "agent.budget_percent must be in (0, 100]"
         );
+        let urls = [
+            c.clickhouse.as_ref().map(|t| &t.url),
+            c.otlp.as_ref().map(|t| &t.url),
+        ];
+        for url in urls.into_iter().flatten() {
+            let ok = reqwest::Url::parse(url).is_ok_and(|u| u.scheme().starts_with("http"));
+            anyhow::ensure!(ok, "export needs an address like http://host:port");
+        }
         if let Some(ch) = &c.clickhouse {
             let ok = |ch: char| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.';
             anyhow::ensure!(
@@ -264,8 +311,16 @@ impl Config {
         (self.declared.len() - 1) as u16
     }
 
+    /// Replaces everything learned before.
     pub fn learn_cidrs(&mut self, cidrs: Vec<(u16, String)>) {
         self.learned = cidrs;
+    }
+
+    /// Adds to what is known; a range that changed hands gets its new class.
+    pub fn learn_more_cidrs(&mut self, cidrs: Vec<(u16, String)>) {
+        self.learned
+            .retain(|(_, old)| !cidrs.iter().any(|(_, new)| new == old));
+        self.learned.extend(cidrs);
     }
 
     /// Weakest first: an identical prefix later in the list wins.
@@ -290,13 +345,11 @@ impl Config {
 
     /// Longest-prefix match, same answer as the kernel's trie.
     pub fn class_of(&self, ip: IpAddr) -> u16 {
-        let ip = u128::from_be_bytes(octets(ip));
         self.cidrs()
             .enumerate()
             .filter_map(|(order, (class, n))| {
-                let (net, len) = parse_cidr(n).ok()?;
-                let mask = u128::MAX.checked_shl(128 - len).unwrap_or(0);
-                (ip & mask == u128::from_be_bytes(net) & mask).then_some((len, order, class))
+                let cidr = parse_cidr(n).ok()?;
+                contains(cidr, ip).then_some((cidr.1, order, class))
             })
             .max()
             .map_or(0, |(_, _, class)| class)
@@ -372,6 +425,11 @@ mod tests {
         c.learn_cidrs(vec![(2, "10.0.1.0/24".into()), (1, "10.0.3.0/24".into())]);
         assert_eq!(name(&c, "10.0.1.1"), "a");
         assert_eq!(name(&c, "10.0.3.1"), "a");
+        // A node left, and its range now belongs to one in the other zone.
+        c.learn_more_cidrs(vec![(2, "10.0.3.0/24".into()), (2, "10.0.4.0/24".into())]);
+        assert_eq!(name(&c, "10.0.3.1"), "b");
+        assert_eq!(name(&c, "10.0.4.1"), "b");
+        assert_eq!(name(&c, "10.0.1.1"), "a");
     }
 
     #[test]
@@ -383,6 +441,8 @@ mod tests {
             format!("{BASE}{}", class("internet", "1.0.0.0/8")),
             format!("{BASE}{}", class("x", "10.0.0.0/99")),
             format!("{BASE}[clickhouse]\nurl='http://x'\ntable='t; DROP'\n"),
+            format!("{BASE}[otlp]\nurl='collector:4318'\n"),
+            format!("{BASE}[otlp]\nurl='http://collector:4318'\npassword='x'\n"),
         ] {
             assert!(Config::parse(&bad).is_err(), "accepted: {bad}");
         }
