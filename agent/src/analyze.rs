@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    collect::{is_runtime, Hits, Process, Workload, GIB},
+    collect::{is_system, starts_containers, Hits, Process, Workload, GIB},
     config::{Config, UNKNOWN},
     governor::{Level, Overhead},
 };
@@ -352,7 +352,7 @@ fn one(
             if cfg.risk.trusts(&w.name) {
                 return None;
             }
-            let (score, reasons) = score(cfg, p, c, base, is_runtime(&w.name));
+            let (score, reasons) = score(cfg, p, c, base, starts_containers(&w.name));
             (score > 0).then(|| ProcessRisk {
                 pid: *pid,
                 exe: p.exe.clone(),
@@ -390,12 +390,12 @@ fn one(
         &risks,
         base,
     );
-    // The runtime's helpers get busy in every rollout. That is not the team's
-    // code, so only an attack counts there.
+    // They get busy in every rollout. That is not the team's code, so only an
+    // attack counts there.
     let cost = !matches!(verdict, Verdict::Normal | Verdict::SuspiciousProcess);
-    if cost && is_runtime(&w.name) {
+    if cost && is_system(&w.name) {
         verdict = Verdict::Normal;
-        explanation = format!("container runtime at work: {explanation}");
+        explanation = format!("the machine itself at work: {explanation}");
     }
 
     let known_exes = w
@@ -874,6 +874,13 @@ mod tests {
         let busy = run(named(workload(40.0, &[("init", 200)])), Some(&base));
         assert_eq!(busy.workloads[0].verdict, Verdict::Normal);
         assert!(busy.workloads[0].explanation.contains("init explains"));
+        let host = |mut w: Workload| {
+            w.name = "(host)".into();
+            w
+        };
+        let calm = run(host(workload(1.0, &[("kswapd", 5)])), None);
+        let busy = run(host(workload(40.0, &[("kswapd", 200)])), Some(&calm));
+        assert_eq!(busy.workloads[0].verdict, Verdict::Normal);
         let mut w = named(workload(40.0, &[("init", 200)]));
         w.processes.get_mut(&7).unwrap().exe = "/memfd:x (deleted)".into();
         w.processes.get_mut(&7).unwrap().bpf_loads = 1;
@@ -904,6 +911,7 @@ mod tests {
         assert_eq!(judged("system.slice/containerd.service", 1), attack);
         assert_eq!(judged("shop/checkout/api", 0), attack);
         assert_eq!(judged("system.slice/not-containerd.service", 0), attack);
+        assert_eq!(judged("(host)", 0), attack);
     }
 
     #[test]
