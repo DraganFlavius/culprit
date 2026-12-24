@@ -36,8 +36,10 @@ const GRACE: Duration = Duration::from_millis(50);
 /// and at most twenty of traffic each, with room to spare. A power of two, as the
 /// kernel wants it.
 fn sample_buffer(cores: usize) -> u32 {
-    const EACH: usize = 40 * size_of::<abi::Sample>();
-    (cores.min(256) * EACH).next_power_of_two().max(1 << 20) as u32
+    const EACH: u32 = 40 * (abi::SAMPLE_STACK + 1024);
+    (cores.min(256) as u32 * EACH)
+        .next_power_of_two()
+        .max(1 << 20)
 }
 
 macro_rules! pod {
@@ -96,6 +98,7 @@ pub struct Probes {
     net: PerCpuHashMap<MapData, NetKey, NetVal>,
     conns: HashMap<MapData, ConnKey, u64>,
     samples: RingBuf<MapData>,
+    deep: HashMap<MapData, u32, u32>,
     signals: RingBuf<MapData>,
     drops: PerCpuArray<MapData, u64>,
     zones: LpmTrie<MapData, [u8; 16], u32>,
@@ -124,6 +127,7 @@ impl Probes {
             .btf(&btf)
             .override_global("AGENT_TGID", &me, true)
             .override_global("UNKNOWN_ZONE", &u32::from(unknown_zone), true)
+            .override_global("COPY_STACKS", &u32::from(cfg.agent.copy_stacks), true)
             .map_max_entries(
                 "SAMPLES",
                 sample_buffer(online_cpus().map_or(1, |c| c.len())),
@@ -147,6 +151,7 @@ impl Probes {
             net: PerCpuHashMap::try_from(take("NET_BYTES")?)?,
             conns: HashMap::try_from(take("CONNS")?)?,
             samples: RingBuf::try_from(take("SAMPLES")?)?,
+            deep: HashMap::try_from(take("DEEP")?)?,
             signals: RingBuf::try_from(take("SIGNALS")?)?,
             drops: PerCpuArray::try_from(take("DROPS")?)?,
             zones: LpmTrie::try_from(take("ZONES")?)?,
@@ -407,23 +412,38 @@ impl Probes {
         Ok(d)
     }
 
-    /// Hands over every sample taken since the last call.
-    pub fn poll_samples(&mut self, mut each: impl FnMut(&abi::Sample)) {
-        // Every byte pattern is a valid Sample, and what a short record does not
-        // hold is covered by its lengths.
-        // SAFETY: Sample is repr(C) and integer-only, for which zero is valid.
-        let mut s: abi::Sample = unsafe { std::mem::zeroed() };
+    /// Hands over every sample taken since the last call: what the kernel knows
+    /// about it, the return addresses it found, and one or two pieces of the stack.
+    pub fn poll_samples(&mut self, mut each: impl FnMut(&abi::SampleHead, &[u64], [&[u8]; 2])) {
+        const HEAD: usize = size_of::<abi::SampleHead>();
+        const CALLS: usize = abi::SAMPLE_CALLS as usize;
         while let Some(item) = self.samples.next() {
-            let n = item.len().min(size_of::<abi::Sample>());
-            if n < std::mem::offset_of!(abi::Sample, calls) {
+            let Some((head, rest)) = item.split_at_checked(HEAD) else {
                 continue;
+            };
+            // SAFETY: length checked above; SampleHead is repr(C), integer-only, and
+            // any byte pattern is a valid value.
+            let head = unsafe { std::ptr::read_unaligned(head.as_ptr().cast::<abi::SampleHead>()) };
+            let mut calls = [0; CALLS];
+            let mut stack: [&[u8]; 2] = [&[], &[]];
+            if let Some((c, s)) = rest.split_at_checked(CALLS * 8) {
+                for (to, from) in calls.iter_mut().zip(c.chunks_exact(8)) {
+                    *to = u64::from_ne_bytes(from.try_into().expect("eight bytes"));
+                }
+                let (first, more) = s.split_at(s.len().min(abi::SAMPLE_STACK as usize));
+                stack = [
+                    &first[..first.len().min(head.stack_len.into())],
+                    &more[..more.len().min(head.more_len as usize)],
+                ];
             }
-            // SAFETY: `n` is within both, which cannot overlap.
-            unsafe {
-                std::ptr::copy_nonoverlapping(item.as_ptr(), (&raw mut s).cast::<u8>(), n);
-            }
-            each(&s);
+            each(&head, &calls[..CALLS.min(head.calls_len.into())], stack);
         }
+    }
+
+    /// From now on samples of this process bring another piece of the stack along,
+    /// from this far above the first.
+    pub fn look_deeper(&mut self, tgid: u32, at: u32) {
+        let _ = self.deep.insert(&tgid, &at, 0);
     }
 
     pub fn poll_signals(&mut self) -> Vec<Signal> {

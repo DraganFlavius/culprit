@@ -2,6 +2,8 @@
 //! Steps from a function to its caller, using a copy of the top of the stack.
 //! Every kind of code has its own rule; none needs frame pointers in the program.
 
+use std::cell::Cell;
+
 use super::cfi::{Base, Rule, Saved};
 
 /// The registers a caller is found by.
@@ -15,19 +17,24 @@ pub struct Registers {
 }
 
 /// What a probe saw of one thread.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct Snapshot<'a> {
     pub registers: Registers,
-    /// Memory around the stack pointer, from this address upwards.
-    pub from: u64,
-    pub stack: &'a [u8],
+    /// Pieces of the stack, each from an address upwards; the first one is around
+    /// the stack pointer.
+    pub stack: [(u64, &'a [u8]); 2],
     /// Return addresses the kernel found by following frame pointers, the current
     /// instruction first. Reaches further than the copy, but skips functions
     /// that keep no frame pointer.
     pub chain: &'a [u64],
     /// Runtimes name the threads that collect garbage and compile.
     pub thread: &'a str,
+    /// The last address that was looked for on the stack but is not in a copy.
+    pub missed: Cell<Option<u64>>,
 }
+
+/// No frame we want to step over is larger.
+const LARGEST_FRAME: u64 = 1 << 20;
 
 /// The interpreter of a JVM keeps the method it runs next to its frame pointer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -50,8 +57,17 @@ fn plain(address: u64) -> u64 {
 
 impl Snapshot<'_> {
     pub fn word(&self, address: u64) -> Option<u64> {
-        let at = usize::try_from(address.checked_sub(self.from)?).ok()?;
-        let bytes = self.stack.get(at..at.checked_add(8)?)?;
+        let found = self.stack.iter().find_map(|(from, bytes)| {
+            let at = usize::try_from(address.checked_sub(*from)?).ok()?;
+            bytes.get(at..at.checked_add(8)?)
+        });
+        let Some(bytes) = found else {
+            let above = address.wrapping_sub(self.stack[0].0);
+            if !self.stack[0].1.is_empty() && above < LARGEST_FRAME {
+                self.missed.set(Some(address));
+            }
+            return None;
+        };
         Some(u64::from_le_bytes(bytes.try_into().ok()?))
     }
 
@@ -183,8 +199,7 @@ mod tests {
                 fp,
                 lr: 0x5555,
             },
-            from: SP,
-            stack,
+            stack: [(SP, stack), (0, &[])],
             ..Default::default()
         }
     }
@@ -234,10 +249,19 @@ mod tests {
         let stack = bytes(&[1, 2]);
         let s = at(&stack, SP - 8);
         assert_eq!(s.word(SP + 8), Some(2));
+        assert_eq!(s.missed.get(), None);
         assert_eq!(s.word(SP + 9), None);
         assert_eq!(s.word(SP - 8), None);
+        assert_eq!(s.missed.replace(None), Some(SP + 9));
         assert_eq!(s.word(u64::MAX), None);
+        assert_eq!(s.missed.get(), None, "no copy would reach that");
         assert_eq!(s.pointed(s.registers), None);
         assert_eq!(s.sized(s.registers, 32), None);
+        let more = bytes(&[7]);
+        let s = Snapshot {
+            stack: [s.stack[0], (SP + 70_000, &more)],
+            ..s
+        };
+        assert_eq!(s.word(SP + 70_000), Some(7));
     }
 }

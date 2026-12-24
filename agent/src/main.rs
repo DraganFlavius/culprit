@@ -306,6 +306,13 @@ fn run() -> Result<()> {
     let a = args(std::env::args().skip(1))?;
     let cfg = Config::load(&a.prices)?;
     fs::create_dir_all(&a.out).with_context(|| format!("create {}", a.out.display()))?;
+    // Sampled stacks pass through our memory: they must not end up in a core dump.
+    let none = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `none` is a live, initialised rlimit.
+    unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) };
     // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
     unsafe {
         libc::signal(libc::SIGTERM, on_stop as *const () as libc::sighandler_t);

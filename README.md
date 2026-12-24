@@ -52,21 +52,20 @@ Every report also states what the agent itself cost and what it lost. More in [d
 
 ## Languages
 
-| Language | CPU per function | Network per function |
-|---|---|---|
-| Go 1.16+ | nothing to do, stripped or not | nothing to do |
-| Java 8+ | nothing to do; [one flag](docs/languages.md#java) for exact inlined loops | `-XX:+PreserveFramePointer` |
-| Node | `NODE_OPTIONS=--perf-basic-prof` | the same |
-| Python 3.12+ | `PYTHONPERFSUPPORT=1` | the same |
-| .NET 8+ | `DOTNET_PerfMapEnabled=3` | the same |
-| C, C++, Rust | keep symbols and frame pointers | the same |
+| Language | What you must do for costs per function |
+|---|---|
+| Go 1.16+, Java 8+ | nothing |
+| C, C++, Rust | keep the symbol table; frame pointers are not needed |
+| Node | `NODE_OPTIONS=--perf-basic-prof` |
+| Python 3.12+ | `PYTHONPERFSUPPORT=1` |
+| .NET 8+ | `DOTNET_PerfMapEnabled=3` |
 
-What each setting costs, and what to do when a name is missing: [docs/languages.md](docs/languages.md).
+How it works, what each setting costs, and what to do when a name is missing: [docs/languages.md](docs/languages.md).
 
 ## Known limits
 
 - Tested end to end on x86_64 with stock Ubuntu kernels 5.15 and 6.8. On ARM, CI checks the cost per function of real programs on Linux 7.0, but not the incident scenarios. Needs 5.15 or later with BTF and cgroup v2; on ARM, 6.0 or later.
-- Costs per function need names and frame pointers. Go and Java CPU work as they are; the others may need a build flag or one environment variable, listed in [docs/languages.md](docs/languages.md). Ruby and PHP code is not split into functions yet. The cost per workload is exact in every language.
+- Ruby and PHP code is not split into functions yet, and Node, Python and .NET need the setting above. The cost per workload is exact in every language.
 - CPU stands for the whole price of a node; memory is not priced separately, so memory-heavy workloads look too cheap.
 - NAT gateways, load balancers and the import of cloud invoices are not modelled.
 - Bytes exclude TCP/IP headers and retransmits. Received UDP is not counted. A socket's last bytes, up to 64 KiB, are reported when it next moves data or closes: late, not lost.

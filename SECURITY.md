@@ -35,10 +35,12 @@ Not used: privileged mode, `CAP_SYS_ADMIN`, any write to the Kubernetes API, any
 | Recorded | Never read |
 |---|---|
 | workload, pod and program names | packet payloads, URLs, headers |
-| function names and source lines | function arguments, variables, objects |
+| function names and source lines | the heap of any process |
 | byte counts per destination class | environment variables |
 | destination IP addresses and ports | contents of the files it reports as opened |
 | paths of a fixed list of sensitive files, when opened | command-line arguments |
+
+**Stacks.** To find out which function called which, every sample brings the top 8 KiB of the running thread's stack into the agent's memory. It can hold anything the program keeps in local variables. The agent uses only the return addresses in it; it never stores, logs or sends the rest, and the next samples overwrite it. `copy_stacks = false` under `[agent]` turns this off, at the price described in [docs/languages.md](docs/languages.md).
 
 Java is the one language whose names exist only in memory. For it the agent reads the JVM's own tables of compiled methods (class, method, file and line), never the heap or a stack, and never writes. `java_names = false` under `[agent]` turns that off.
 

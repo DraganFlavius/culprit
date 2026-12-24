@@ -94,6 +94,9 @@ pub struct Agent {
     /// Read the method tables in a JVM's memory. Without them Java functions
     /// have no names; everything else about a Java workload stays the same.
     pub java_names: bool,
+    /// Bring the top of a sampled thread's stack along to find callers. Without
+    /// it only code with frame pointers is attributed correctly.
+    pub copy_stacks: bool,
 }
 
 impl Default for Agent {
@@ -105,6 +108,7 @@ impl Default for Agent {
             learn_windows: 60,
             confirm_windows: 3,
             java_names: true,
+            copy_stacks: true,
         }
     }
 }

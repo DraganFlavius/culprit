@@ -168,16 +168,28 @@ impl Collector {
                 SignalKind::BpfLoad => self.evidence(s.tgid, s.cgroup).bpf_loads += 1,
             }
         }
-        probes.poll_samples(|s| self.sample(s));
+        let mut deeper = HashMap::new();
+        probes.poll_samples(|head, calls, stack| {
+            if let Some(at) = self.sample(head, calls, stack) {
+                deeper.insert(head.tgid, at);
+            }
+        });
+        for (tgid, at) in deeper {
+            probes.look_deeper(tgid, at);
+        }
     }
 
-    fn sample(&mut self, s: &abi::Sample) {
-        let f = if s.calls_len == 0 && s.stack_len == 0 {
+    /// Returns where another piece of the stack would have led to the owner.
+    fn sample(&mut self, s: &abi::SampleHead, calls: &[u64], stack: [&[u8]; 2]) -> Option<u32> {
+        let mut deeper = None;
+        let from = s.sp.wrapping_sub(abi::SAMPLE_BELOW.into());
+        let f = if calls.is_empty() && stack[0].is_empty() {
             Function::group("kernel")
         } else if s.tgid == std::process::id() {
             Function::group("culprit") // no report shows what we do
         } else {
             let exe = self.evidence(s.tgid, s.cgroup).exe.clone();
+            let thread = s.thread.split(|c| *c == 0).next();
             let seen = Snapshot {
                 registers: Registers {
                     ip: s.ip,
@@ -185,17 +197,23 @@ impl Collector {
                     fp: s.fp,
                     lr: s.lr,
                 },
-                from: s.sp.wrapping_sub(abi::SAMPLE_BELOW.into()),
-                stack: &s.stack[..s.stack.len().min(s.stack_len.into())],
-                chain: &s.calls[..s.calls.len().min(s.calls_len.into())],
-                thread: s
-                    .thread
-                    .split(|c| *c == 0)
-                    .next()
+                stack: [
+                    (from, stack[0]),
+                    (from.wrapping_add(s.more_at.into()), stack[1]),
+                ],
+                chain: calls,
+                thread: thread
                     .and_then(|t| std::str::from_utf8(t).ok())
                     .unwrap_or(""),
+                ..Default::default()
             };
-            self.symbols.owner(s.tgid, &exe, &seen)
+            let owner = self.symbols.owner(s.tgid, &exe, &seen);
+            deeper = owner.missed.and_then(|at| {
+                // From the start of its page: what else belongs there comes along.
+                let at = u32::try_from(at.checked_sub(from)?).ok()? & !4095;
+                (at >= abi::SAMPLE_STACK && at != s.more_at).then_some(at)
+            });
+            owner.function
         };
         let w = self.window.entry(s.cgroup).or_default();
         if s.kind == abi::SAMPLE_CPU {
@@ -203,7 +221,7 @@ impl Collector {
             let p = w.processes.entry(s.tgid).or_default();
             p.samples += s.weight;
             p.functions.entry(f).or_default().add(s.weight);
-            return;
+            return deeper;
         }
         let peer = match s.peer_port {
             0 => address(&s.peer).to_string(),
@@ -212,6 +230,7 @@ impl Collector {
         let h = w.traffic_by_function.entry((s.class_id, f)).or_default();
         h.add(s.weight);
         *w.traffic_by_peer.entry((s.class_id, peer)).or_default() += s.weight;
+        deeper
     }
 
     /// Takes one closed epoch out of the kernel.

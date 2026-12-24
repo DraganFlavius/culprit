@@ -57,6 +57,15 @@ impl Function {
     }
 }
 
+/// Who pays for a sample.
+#[derive(Debug)]
+pub struct Owner {
+    pub function: Function,
+    /// No application code was found, but this address of the stack, which was not
+    /// copied, leads on.
+    pub missed: Option<u64>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Origin {
     /// The process's own executable.
@@ -104,6 +113,7 @@ struct Target {
     /// can stand for several methods, inlined into each other.
     moving: HashMap<u64, Vec<Frame>>,
     interpreted: HashMap<Interpreted, Option<Frame>>,
+    java_frames: HashMap<u64, Option<JavaFrame>>,
     /// How far Go code has moved the stack pointer, by address.
     moved: HashMap<u64, Option<u64>>,
     mappings: Option<Mappings>,
@@ -176,6 +186,7 @@ impl Symbols {
         for t in self.targets.values_mut() {
             t.moving.clear();
             t.interpreted.clear();
+            t.java_frames.clear();
             t.mappings = None;
             t.memory.forget();
             t.current = false;
@@ -188,13 +199,13 @@ impl Symbols {
     }
 
     /// The function that owns what a thread was doing.
-    pub fn owner(&mut self, tgid: u32, exe: &str, seen: &Snapshot) -> Function {
+    pub fn owner(&mut self, tgid: u32, exe: &str, seen: &Snapshot) -> Owner {
         let mut t = self
             .targets
             .remove(&tgid)
             .filter(|t| t.exe == exe)
             .unwrap_or_else(|| Target::new(tgid, exe));
-        let places = self.walk(&mut t, seen);
+        let (places, missed) = self.walk(&mut t, seen);
         let code: Vec<u64> = places
             .iter()
             .filter_map(|p| match p {
@@ -215,9 +226,13 @@ impl Symbols {
                 }
             }
         }
-        let f = owner(&frames, seen.thread);
+        let background = background(&frames, seen.thread).is_some();
+        let owner = Owner {
+            function: owner(&frames, seen.thread),
+            missed: missed.filter(|_| !background && !frames.iter().any(|f| f.app)),
+        };
         self.targets.insert(tgid, t);
-        f
+        owner
     }
 
     pub fn forget(&mut self, tgid: u32) {
@@ -228,10 +243,12 @@ impl Symbols {
         self.targets.retain(|t, _| alive(*t));
     }
 
-    /// Every frame we can find, innermost first.
-    fn walk(&mut self, t: &mut Target, seen: &Snapshot) -> Vec<Place> {
+    /// Every frame we can find, innermost first, and the address on the stack that
+    /// would have led further.
+    fn walk(&mut self, t: &mut Target, seen: &Snapshot) -> (Vec<Place>, Option<u64>) {
         let mut places = Vec::with_capacity(16);
         let mut r = seen.registers;
+        let mut missed = None;
         for depth in 0..MAX_FRAMES {
             let innermost = depth == 0;
             let at = if innermost { r.ip } else { r.ip - 1 };
@@ -239,6 +256,7 @@ impl Symbols {
                 break; // the stack was followed too far
             };
             places.push(Place::Code(at));
+            seen.missed.set(None);
             let next = if t.is_generated(&region) {
                 self.step_generated(t, seen, r, at, innermost, &mut places)
             } else {
@@ -247,7 +265,11 @@ impl Symbols {
             match next {
                 // A caller's frame is always further up.
                 Some(n) if n.ip != 0 && n.sp >= r.sp && n != r => r = n,
-                _ => break,
+                Some(_) => break,
+                None => {
+                    missed = seen.missed.get();
+                    break;
+                }
             }
         }
         // The kernel's own walk sees further, but not every function.
@@ -259,7 +281,7 @@ impl Symbols {
                 places.push(Place::Code(at));
             }
         }
-        places
+        (places, missed)
     }
 
     fn step_generated(
@@ -272,7 +294,7 @@ impl Symbols {
         places: &mut Vec<Place>,
     ) -> Option<Registers> {
         t.read_runtime(self.java);
-        match t.java(|j, m| j.frame(m, at)) {
+        match t.java_frame(at) {
             Some(JavaFrame::Sized(n)) => {
                 let next = seen.sized(r, n);
                 if !innermost || next.is_some_and(|n| t.is_return(n.ip)) {
@@ -301,7 +323,7 @@ impl Symbols {
                 .filter(|n| t.is_return(n.ip) && t.follows_a_call(n.ip))
                 .or_else(|| {
                     t.guess(seen, r, |t, ip| {
-                        matches!(t.java(|j, m| j.frame(m, ip)), Some(JavaFrame::Sized(_)))
+                        matches!(t.java_frame(ip), Some(JavaFrame::Sized(_)))
                     })
                 }),
             // Every other runtime we know keeps frame pointers in what it compiles.
@@ -474,6 +496,7 @@ impl Target {
             fixed: HashMap::new(),
             moving: HashMap::new(),
             interpreted: HashMap::new(),
+            java_frames: HashMap::new(),
             moved: HashMap::new(),
             mappings: None,
             binaries: HashMap::new(),
@@ -552,6 +575,15 @@ impl Target {
         ask(self.jvm.as_ref()?, &mut self.memory)
     }
 
+    fn java_frame(&mut self, at: u64) -> Option<JavaFrame> {
+        if let Some(known) = self.java_frames.get(&at) {
+            return *known;
+        }
+        let frame = self.java(|j, m| j.frame(m, at));
+        self.java_frames.insert(at, frame);
+        frame
+    }
+
     fn mapped(&mut self, at: u64) -> Option<Frame> {
         if let Some(f) = self.map.as_ref()?.find(at) {
             return Some(f);
@@ -570,17 +602,18 @@ impl Target {
         r: Registers,
         fits: impl Fn(&mut Self, u64) -> bool,
     ) -> Option<Registers> {
-        let words = seen.stack.len() as u64 / 8;
-        let first = r.sp.checked_sub(seen.from)?.div_ceil(8);
+        let (from, bytes) = seen.stack[0];
+        let words = bytes.len() as u64 / 8;
+        let first = r.sp.checked_sub(from)?.div_ceil(8);
         for i in first..words {
-            let slot = seen.from.checked_add(i * 8)?;
+            let slot = from.checked_add(i * 8)?;
             let ip = seen.word(slot)?;
             if !self.is_return(ip) || !self.follows_a_call(ip) || !fits(self, ip - 1) {
                 continue;
             }
             // The caller's frame pointer was saved on the way, or never touched.
             let saved = (first..i).rev().find_map(|j| {
-                let fp = seen.word(seen.from + j * 8)?;
+                let fp = seen.word(from + j * 8)?;
                 let next = seen.word(fp.checked_add(8)?)?;
                 self.is_return(next).then_some(fp)
             });

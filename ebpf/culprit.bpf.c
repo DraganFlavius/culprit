@@ -38,6 +38,7 @@ char LICENSE[] SEC("license") = "Dual BSD/GPL";
 
 const volatile __u32 AGENT_TGID = 0;
 const volatile __u32 UNKNOWN_ZONE = 0;
+const volatile __u32 COPY_STACKS = 1;
 
 // ----------------------------------------------- CO-RE views of the kernel ---
 
@@ -135,6 +136,16 @@ struct path_buf {
 	char b[128];
 };
 
+struct Sample {
+	struct SampleHead h;
+	__u64 calls[SAMPLE_CALLS];
+	__u8 stack[SAMPLE_STACK];
+};
+struct DeepSample {
+	struct Sample s;
+	__u8 more[SAMPLE_MORE];
+};
+
 // ------------------------------------------------------------------- Maps ----
 
 struct {
@@ -149,6 +160,15 @@ struct {
 	__uint(type, BPF_MAP_TYPE_RINGBUF);
 	__uint(max_entries, 1024 * 1024);
 } SAMPLES SEC(".maps");
+
+// Processes whose callers the agent did not find in `stack`, and how far above its
+// start the rest begins.
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, __u32);
+	__type(value, __u32);
+} DEEP SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_HASH);
@@ -311,52 +331,92 @@ static __always_inline __u16 classify(const struct addr16 *a)
 // tables that do not belong in the kernel.
 static __always_inline void snapshot(void *ctx, struct Sample *s, struct pt_regs *regs)
 {
-	__u64 from, rest;
+	__u64 from, first;
 	long n;
 
-	bpf_probe_read_kernel(&s->ip, sizeof(s->ip), &PT_REGS_IP(regs));
-	bpf_probe_read_kernel(&s->sp, sizeof(s->sp), &PT_REGS_SP(regs));
-	bpf_probe_read_kernel(&s->fp, sizeof(s->fp), &PT_REGS_FP(regs));
+	bpf_probe_read_kernel(&s->h.ip, sizeof(s->h.ip), &PT_REGS_IP(regs));
+	bpf_probe_read_kernel(&s->h.sp, sizeof(s->h.sp), &PT_REGS_SP(regs));
+	bpf_probe_read_kernel(&s->h.fp, sizeof(s->h.fp), &PT_REGS_FP(regs));
 #if defined(__TARGET_ARCH_arm64)
-	bpf_probe_read_kernel(&s->lr, sizeof(s->lr), &PT_REGS_RET(regs));
+	bpf_probe_read_kernel(&s->h.lr, sizeof(s->h.lr), &PT_REGS_RET(regs));
 #else
-	s->lr = 0;
+	s->h.lr = 0;
 #endif
+	bpf_get_current_comm(s->h.thread, sizeof(s->h.thread));
 	n = bpf_get_stack(ctx, s->calls, sizeof(s->calls), BPF_F_USER_STACK);
-	s->calls_len = n > 0 ? n / sizeof(__u64) : 0;
-	s->stack_len = 0;
-	from = s->sp - SAMPLE_BELOW;
+	s->h.calls_len = n > 0 ? n / sizeof(__u64) : 0;
+	s->h.stack_len = s->h.more_at = s->h.more_len = 0;
+	if (!COPY_STACKS)
+		return;
+	from = s->h.sp - SAMPLE_BELOW;
 	if (!bpf_probe_read_user(s->stack, SAMPLE_STACK, (void *)from)) {
-		s->stack_len = SAMPLE_STACK;
+		s->h.stack_len = SAMPLE_STACK;
 		return;
 	}
-	// Close to the end of the stack: only what is left of this page.
-	rest = SAMPLE_BELOW + 4096 - (s->sp & 4095);
-	if (rest <= SAMPLE_STACK && !bpf_probe_read_user(s->stack, rest, (void *)from))
-		s->stack_len = rest;
+	// The stack ends before that. It ends with a page, so go page by page.
+	first = 4096 - (from & 4095);
+	if (bpf_probe_read_user(s->stack, first, (void *)from))
+		return;
+	s->h.stack_len = first;
+	if (!bpf_probe_read_user(s->stack + first, 4096, (void *)(from + first)))
+		s->h.stack_len = first + 4096;
 }
 
-static __always_inline struct Sample *begin_sample(void *ctx)
+static __always_inline void deeper(struct DeepSample *d, __u32 at)
+{
+	__u64 from = d->s.h.sp - SAMPLE_BELOW + at, len;
+	int i;
+
+	if (!COPY_STACKS)
+		return;
+	d->s.h.more_at = at;
+	if (!bpf_probe_read_user(d->more, SAMPLE_MORE, (void *)from)) {
+		d->s.h.more_len = SAMPLE_MORE;
+		return;
+	}
+	len = 4096 - (from & 4095);
+	if (bpf_probe_read_user(d->more, len, (void *)from))
+		return;
+	for (i = 0; i < SAMPLE_MORE / 4096 - 1; i++) {
+		if (len > SAMPLE_MORE - 4096 || bpf_probe_read_user(d->more + len, 4096, (void *)(from + len)))
+			break;
+		len += 4096;
+	}
+	d->s.h.more_len = len;
+}
+
+static __always_inline struct SampleHead *begin_sample(void *ctx, __u32 tgid)
 {
 	struct task_struct *task = bpf_get_current_task_btf();
 	struct task_struct___cr *t = (void *)task;
+	struct SampleHead *h;
+	struct DeepSample *d;
 	struct Sample *s;
+	__u32 *at;
 
 	if (BPF_CORE_READ(t, flags) & (PF_KTHREAD | PF_IO_WORKER)) {
-		s = bpf_ringbuf_reserve(&SAMPLES, offsetof(struct Sample, calls), 0);
-		if (s) {
-			s->ip = s->sp = s->fp = s->lr = 0;
-			s->calls_len = s->stack_len = 0;
-			__builtin_memset(s->thread, 0, sizeof(s->thread));
+		h = bpf_ringbuf_reserve(&SAMPLES, sizeof(*h), 0);
+		if (h) {
+			h->ip = h->sp = h->fp = h->lr = 0;
+			h->calls_len = h->stack_len = h->more_at = h->more_len = 0;
+			__builtin_memset(h->thread, 0, sizeof(h->thread));
 		}
-		return s;
+		return h;
+	}
+	at = bpf_map_lookup_elem(&DEEP, &tgid);
+	if (at) {
+		d = bpf_ringbuf_reserve(&SAMPLES, sizeof(*d), 0);
+		if (!d)
+			return 0;
+		snapshot(ctx, &d->s, (struct pt_regs *)bpf_task_pt_regs(task));
+		deeper(d, *at);
+		return &d->s.h;
 	}
 	s = bpf_ringbuf_reserve(&SAMPLES, sizeof(*s), 0);
-	if (s) {
-		bpf_get_current_comm(s->thread, sizeof(s->thread));
-		snapshot(ctx, s, (struct pt_regs *)bpf_task_pt_regs(task));
-	}
-	return s;
+	if (!s)
+		return 0;
+	snapshot(ctx, s, (struct pt_regs *)bpf_task_pt_regs(task));
+	return &s->h;
 }
 
 // -------------------------------------------------------------------- CPU ----
@@ -365,12 +425,12 @@ static __always_inline void cpu_sample(struct bpf_perf_event_data *ctx)
 {
 	__u64 id = bpf_get_current_pid_tgid();
 	struct Ctrl *c = ctrl();
-	struct Sample *s;
+	struct SampleHead *s;
 
 	if (id == 0 || !c || !one_in(TICK_CPU, c->cpu_one_in)) // id 0: idle CPU
 		return;
 
-	s = begin_sample(ctx);
+	s = begin_sample(ctx, id >> 32);
 	if (!s) {
 		drop(DROP_CPU, c->cpu_one_in);
 		return;
@@ -518,7 +578,7 @@ static __always_inline void commit(void *ctx, struct SockState *s, struct Ctrl *
 	struct NetKey key = {};
 	struct NetVal *v, init;
 	__u64 bytes = s->tx + s->rx, whole, now, *acc, *next;
-	struct Sample *flow;
+	struct SampleHead *flow;
 
 	s->epoch = c->epoch;
 	if (!bytes)
@@ -560,7 +620,7 @@ static __always_inline void commit(void *ctx, struct SockState *s, struct Ctrl *
 	*next = now + FLOW_SAMPLE_NS;
 	whole = *acc;
 	*acc = 0;
-	flow = begin_sample(ctx);
+	flow = begin_sample(ctx, s->tgid);
 	if (!flow) {
 		drop(DROP_DETAIL, whole);
 		return;

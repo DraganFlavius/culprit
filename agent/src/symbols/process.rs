@@ -193,12 +193,17 @@ impl Memory {
     /// A zero-terminated string of at most 128 bytes.
     pub fn text(&mut self, at: u64) -> Option<String> {
         let mut s = Vec::new();
-        for i in 0..128 {
-            match self.u8(at.checked_add(i)?)? {
-                0 => break,
-                c => s.push(c),
+        while s.len() < 128 {
+            let at = at.checked_add(s.len() as u64)?;
+            let skip = at as usize % PIECE;
+            let rest = &self.piece(at - skip as u64)?[skip..];
+            let end = rest.iter().position(|c| *c == 0);
+            s.extend_from_slice(&rest[..end.unwrap_or(rest.len())]);
+            if end.is_some() {
+                break;
             }
         }
+        s.truncate(128);
         Some(String::from_utf8_lossy(&s).into_owned())
     }
 }
@@ -268,6 +273,10 @@ mod tests {
         let mut out = vec![0; 4196];
         m.read(data.as_ptr() as u64 + 50, &mut out).unwrap();
         assert_eq!(out, data[50..4246]);
+        let text = format!("{}\0rest", "x".repeat(700));
+        let at = text.as_ptr() as u64;
+        assert_eq!(m.text(at + 600).unwrap().len(), 100);
+        assert_eq!(m.text(at).unwrap().len(), 128, "cut");
         assert_eq!(m.u64(8), None, "nothing is mapped there");
         assert_eq!(m.u64(u64::MAX - 3), None);
     }

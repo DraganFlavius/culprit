@@ -49,6 +49,9 @@ constants! {
     /// alone uses 4 KiB.
     SAMPLE_CALLS = 48;
     SAMPLE_STACK = 8192;
+    /// A second piece, for processes that need it, from where the agent says:
+    /// Java 8 and 11 keep a buffer of 64 KiB on the stack while they send.
+    SAMPLE_MORE = 16384;
     /// The copy starts this far below the stack pointer: a function may use that
     /// much without moving it, and assembly does.
     SAMPLE_BELOW = 128;
@@ -68,12 +71,12 @@ abi! {
     /// Written by the daemon, read by every probe.
     struct Ctrl { epoch: u32, stack_every: u32, cpu_one_in: u32, net_one_in: u32 }
     /// What one thread was doing, for CPU time or for traffic: its registers and
-    /// the top of its stack. `weight` is samples or bytes. A kernel thread has no
-    /// stack of its own and sends nothing after `stack_len`.
-    struct Sample {
+    /// the top of its stack. `weight` is samples or bytes. Return addresses and
+    /// the stack follow; a kernel thread has neither and sends only this.
+    struct SampleHead {
         cgroup: u64, weight: u64, ip: u64, sp: u64, fp: u64, lr: u64, peer: u8[16],
         thread: u8[16], tgid: u32, kind: u32, class_id: u16, peer_port: u16, calls_len: u16, stack_len: u16,
-        calls: u64[48], stack: u8[8192],
+        more_at: u32, more_len: u32,
     }
     /// Bounded by design: processes x traffic classes, never ports or addresses.
     struct NetKey { cgroup: u64, tgid: u32, class_id: u16, epoch: u16 }
