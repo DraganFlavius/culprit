@@ -92,7 +92,7 @@ sudo cp $state/report.json "$out/healthy.json"
 say "baseline learned"
 
 kubectl -n shop exec deploy/web -- sh -c 'cp /bin/loads /tmp/.kworker-upd; /tmp/.kworker-upd miner-sim 9999 203.0.113.50 >/dev/null 2>&1 &'
-kubectl -n shop patch deploy checkout --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/args/1","value":"v2"}]' >/dev/null
+kubectl -n shop patch deploy checkout --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/command/1","value":"v2"}]' >/dev/null
 kubectl -n shop rollout status deploy/checkout --timeout=180s >/dev/null
 found() { [ "$(kubectl -n culprit logs ds/culprit | grep -cE '"to":"(code_regression|suspicious_process)".*"workload":"shop/')" -ge 2 ]; }
 within 240 found || true
