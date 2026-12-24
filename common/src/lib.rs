@@ -45,13 +45,13 @@ constants! {
     SAMPLE_CPU = 1;
     SAMPLE_NET = 2;
     /// Return addresses and stack bytes in one sample. The function that owns a
-    /// cost is near the top, but libraries keep large buffers there: Rust's sort
-    /// alone uses 4 KiB.
+    /// cost is near the top of the stack.
     SAMPLE_CALLS = 48;
-    SAMPLE_STACK = 8192;
-    /// A second piece, for processes that need it, from where the agent says:
-    /// Java 8 and 11 keep a buffer of 64 KiB on the stack while they send.
-    SAMPLE_MORE = 16384;
+    SAMPLE_STACK = 2048;
+    /// A second piece, for processes that need it, from where the agent says.
+    /// Libraries keep buffers on the stack: 4 KiB in Rust's sort, 64 KiB in what
+    /// Java 8 and 11 send with.
+    SAMPLE_MORE = 8192;
     /// The copy starts this far below the stack pointer: a function may use that
     /// much without moving it, and assembly does.
     SAMPLE_BELOW = 128;

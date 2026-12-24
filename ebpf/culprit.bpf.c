@@ -30,7 +30,7 @@ char LICENSE[] SEC("license") = "Dual BSD/GPL";
 #define TCP_SYN_SENT 2
 #define IPPROTO_TCP 6
 #define IPPROTO_UDP 17
-#define FLOW_SAMPLE_NS 10000000 // at most 100 traffic samples a second and CPU
+#define FLOW_SAMPLE_NS 25000000 // at most 40 traffic samples a second and CPU
 #define NAT_FRESH_SECONDS 180 // conntrack keeps an idle UDP flow this long
 #define NF_NAT_MANIP_DST 1
 #define NF_NAT_RANGE_MAP_IPS (1 << 0)
@@ -331,7 +331,7 @@ static __always_inline __u16 classify(const struct addr16 *a)
 // tables that do not belong in the kernel.
 static __always_inline void snapshot(void *ctx, struct Sample *s, struct pt_regs *regs)
 {
-	__u64 from, first;
+	__u64 from, rest;
 	long n;
 
 	bpf_probe_read_kernel(&s->h.ip, sizeof(s->h.ip), &PT_REGS_IP(regs));
@@ -353,19 +353,15 @@ static __always_inline void snapshot(void *ctx, struct Sample *s, struct pt_regs
 		s->h.stack_len = SAMPLE_STACK;
 		return;
 	}
-	// The stack ends before that. It ends with a page, so go page by page.
-	first = 4096 - (from & 4095);
-	if (bpf_probe_read_user(s->stack, first, (void *)from))
-		return;
-	s->h.stack_len = first;
-	if (!bpf_probe_read_user(s->stack + first, 4096, (void *)(from + first)))
-		s->h.stack_len = first + 4096;
+	// The stack ends before that, and it ends with a page.
+	rest = 4096 - (from & 4095);
+	if (rest <= SAMPLE_STACK && !bpf_probe_read_user(s->stack, rest, (void *)from))
+		s->h.stack_len = rest;
 }
 
 static __always_inline void deeper(struct DeepSample *d, __u32 at)
 {
 	__u64 from = d->s.h.sp - SAMPLE_BELOW + at, len;
-	int i;
 
 	if (!COPY_STACKS)
 		return;
@@ -377,12 +373,9 @@ static __always_inline void deeper(struct DeepSample *d, __u32 at)
 	len = 4096 - (from & 4095);
 	if (bpf_probe_read_user(d->more, len, (void *)from))
 		return;
-	for (i = 0; i < SAMPLE_MORE / 4096 - 1; i++) {
-		if (len > SAMPLE_MORE - 4096 || bpf_probe_read_user(d->more + len, 4096, (void *)(from + len)))
-			break;
-		len += 4096;
-	}
 	d->s.h.more_len = len;
+	if (!bpf_probe_read_user(d->more + len, 4096, (void *)(from + len)))
+		d->s.h.more_len = len + 4096;
 }
 
 static __always_inline struct SampleHead *begin_sample(void *ctx, __u32 tgid)

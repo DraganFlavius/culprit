@@ -19,7 +19,7 @@ The nearest function on the stack that the application's authors wrote or added 
 
 ## How the caller is found
 
-Following frame pointers fails in most programs, because compilers leave them out. Instead a sample carries the registers and the top 8 KiB of the stack, and the agent steps through it with what each kind of code says about itself:
+Following frame pointers fails in most programs, because compilers leave them out. Instead a sample carries the registers and the top 2 KiB of the stack, and the agent steps through it with what each kind of code says about itself:
 
 | Code | Says how to find its caller |
 |---|---|
@@ -28,7 +28,7 @@ Following frame pointers fails in most programs, because compilers leave them ou
 | Java | frame sizes in the JVM's tables; interpreted methods from the interpreter's frames |
 | JavaScript, Python, C# | frame pointers, which their compilers always keep |
 
-A caller further up than 8 KiB is found only if everything below it keeps frame pointers. Where nothing describes the code, as in Alpine's C library, the agent takes the nearest word on the stack that follows a call instruction.
+Where a library keeps a large buffer on the stack, that is not enough. The agent notices, and from then on samples of that process bring another 8 KiB from where the walk ended. Where nothing describes the code, as in Alpine's C library, the agent takes the nearest word on the stack that follows a call instruction.
 
 `copy_stacks = false` under `[agent]` turns the copying off. Then only programs and libraries built with frame pointers are split correctly.
 

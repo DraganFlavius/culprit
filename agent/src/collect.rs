@@ -209,9 +209,16 @@ impl Collector {
             };
             let owner = self.symbols.owner(s.tgid, &exe, &seen);
             deeper = owner.missed.and_then(|at| {
-                // From the start of its page: what else belongs there comes along.
-                let at = u32::try_from(at.checked_sub(from)?).ok()? & !4095;
-                (at >= abi::SAMPLE_STACK && at != s.more_at).then_some(at)
+                let at = u32::try_from(at.checked_sub(from)?).ok()?;
+                // Right behind the first piece if that covers it, so that several
+                // paths through one process agree; else from its page on.
+                let near = abi::SAMPLE_STACK + abi::SAMPLE_MORE - 1024;
+                let at = if at < near {
+                    abi::SAMPLE_STACK
+                } else {
+                    at & !4095
+                };
+                (at != s.more_at).then_some(at)
             });
             owner.function
         };

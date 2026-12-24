@@ -32,14 +32,11 @@ static OBJECT: &[u8] = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/cu
 /// run for microseconds; a straggler is not lost either, it shows up next drain.
 const GRACE: Duration = Duration::from_millis(50);
 
-/// Bytes for the samples of `cores`, between two visits of the agent: ten of CPU
-/// and at most twenty of traffic each, with room to spare. A power of two, as the
-/// kernel wants it.
+/// Bytes for the samples of `cores`. A core takes at most 90 in a second, and on a
+/// saturated node it can be two seconds before the agent gets to run. A power of
+/// two, as the kernel wants it.
 fn sample_buffer(cores: usize) -> u32 {
-    const EACH: u32 = 40 * (abi::SAMPLE_STACK + 1024);
-    (cores.min(256) as u32 * EACH)
-        .next_power_of_two()
-        .max(1 << 20)
+    (cores.clamp(4, 256) as u32 * (512 << 10)).next_power_of_two()
 }
 
 macro_rules! pod {
@@ -427,8 +424,8 @@ impl Probes {
             let mut calls = [0; CALLS];
             let mut stack: [&[u8]; 2] = [&[], &[]];
             if let Some((c, s)) = rest.split_at_checked(CALLS * 8) {
-                for (to, from) in calls.iter_mut().zip(c.chunks_exact(8)) {
-                    *to = u64::from_ne_bytes(from.try_into().expect("eight bytes"));
+                for (to, from) in calls.iter_mut().zip(c.as_chunks::<8>().0) {
+                    *to = u64::from_ne_bytes(*from);
                 }
                 let (first, more) = s.split_at(s.len().min(abi::SAMPLE_STACK as usize));
                 stack = [
