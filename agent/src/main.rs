@@ -389,8 +389,17 @@ fn run() -> Result<()> {
         rlim_cur: 0,
         rlim_max: 0,
     };
-    // SAFETY: `none` is a live, initialised rlimit.
-    unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) };
+    let mut files = none;
+    // SAFETY: both are live, initialised rlimits.
+    unsafe {
+        libc::setrlimit(libc::RLIMIT_CORE, &none);
+        // Every program and library whose functions we name stays open, and a
+        // busy node has more of them than the usual 1024.
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut files) == 0 {
+            files.rlim_cur = files.rlim_max;
+            libc::setrlimit(libc::RLIMIT_NOFILE, &files);
+        }
+    }
     // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
     unsafe {
         libc::signal(libc::SIGTERM, on_stop as *const () as libc::sighandler_t);
