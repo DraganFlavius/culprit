@@ -36,7 +36,8 @@ def number(text, key):
 
 # 1. Verdicts: three different causes at once, plus a healthy neighbour.
 base, inc, late = report("baseline"), report("incident"), report("late-start")
-check("healthy shop raises nothing", all(w["verdict"] == "normal" for w in base["workloads"]))
+ours = lambda name: name.startswith("shop/")  # on a real machine others run too
+check("healthy shop raises nothing", all(w["verdict"] == "normal" for w in base["workloads"] if ours(w["name"])))
 want = {"web-frontend": "suspicious_process", "checkout-api": "code_regression",
         "reports-worker": "costly_traffic", "image-resizer": "normal", "search-api": "normal"}
 for r, when in ((inc, "incident"), (late, "agent started after the attacker")):
@@ -92,7 +93,7 @@ check("normal load: full detail inside budget", inc["quality"]["overhead"]["leve
       f"{inc['quality']['overhead']['probes_percent'] + inc['quality']['overhead']['daemon_percent']:.2f}% of node")
 
 # 6. Daemon and export.
-events = [json.loads(l) for l in (out / "daemon.log").read_text().splitlines()]
+events = [e for e in map(json.loads, (out / "daemon.log").read_text().splitlines()) if ours(e["workload"])]
 check("daemon stops cleanly", "### daemon exit 0" in log)
 check("daemon reports exactly one change: the attack", [(e["workload"], e["to"]) for e in events] == [("shop/web-frontend", "suspicious_process")], str([(e["workload"], e["to"]) for e in events]))
 batches = sorted((out / "rows").glob("*.gz"))

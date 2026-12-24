@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs inside the test VM. Workloads print their own ground truth ("truth ...");
+# Runs inside the test VM, or through e2e/host/run.sh in a container. Workloads print their own ground truth ("truth ...");
 # e2e/vm/check.py compares it with the agent's reports.
 for m in nf_defrag_ipv4 nf_defrag_ipv6 libcrc32c nf_conntrack nf_nat x_tables ip_tables iptable_nat xt_nat xt_tcpudp nfnetlink nf_conntrack_netlink; do
   [ -f /m/$m.ko ] && insmod /m/$m.ko
@@ -50,8 +50,8 @@ agent exact-sendfile 14; in_cg reports-worker loads sendfile 6 10.0.2.10 & fin
 agent exact-slow 24; in_cg reports-worker loads nb-writer 8 10.0.2.10 9001 & fin
 agent exact-udp 10; in_cg reports-worker loads udp 0 10.0.2.10 & fin
 
-iptables-legacy -t nat -A OUTPUT -d 10.96.0.20 -p tcp --dport 9000 -j DNAT --to-destination 10.0.2.10:9000
-iptables-legacy -t nat -A OUTPUT -d 10.96.0.20 -p udp --dport 9000 -j DNAT --to-destination 10.0.2.10:9000
+${IPTABLES:-iptables-legacy} -t nat -A OUTPUT -d 10.96.0.20 -p tcp --dport 9000 -j DNAT --to-destination 10.0.2.10:9000
+${IPTABLES:-iptables-legacy} -t nat -A OUTPUT -d 10.96.0.20 -p udp --dport 9000 -j DNAT --to-destination 10.0.2.10:9000
 agent service-new 14; in_cg reports-worker loads reports 8 10.96.0.20 & fin
 in_cg reports-worker loads reports 30 10.96.0.20 & sleep 4; agent service-old 12; fin; clean
 agent service-udp 10; in_cg reports-worker loads udp 0 10.96.0.20 & fin
@@ -75,6 +75,7 @@ kill -TERM $D; wait $D; echo "### daemon exit $?"; sleep 2; cat $O/daemon.log $O
 echo "### governor: a flood it cannot afford"
 loads sink & S=$!; sleep 1; in_cg reports-worker loads net-bench 40 127.0.0.1 >/dev/null &
 agent governor 35; fin; clean; kill $S; sleep 1
+[ -z "$QUICK" ] || { echo "### END"; exit; }
 echo "### overhead"; sed 's/^budget_percent.*/budget_percent = 100.0/' /prices.toml > /tmp/free.toml
 PRICES=/tmp/free.toml ROUNDS=4 sh /overhead.sh; echo "with the 1% budget:"; PRICES=/prices.toml ROUNDS=4 WARM=16 sh /overhead.sh
 echo "### END"

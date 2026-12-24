@@ -65,7 +65,7 @@ How it works, what each setting costs, and what to do when a name is missing: [d
 
 ## Known limits
 
-- Tested end to end on x86_64 with stock Ubuntu kernels 5.15 and 6.8. On ARM, CI checks the cost per function of real programs on Linux 7.0, but not the incident scenarios. Needs 5.15 or later with BTF and cgroup v2; on ARM, 6.0 or later.
+- Tested end to end on x86_64 with stock Ubuntu kernels 5.15 and 6.8, and on x86 and ARM with Linux 7.0. The Kubernetes test runs on x86 only. Needs 5.15 or later with BTF and cgroup v2; on ARM, 6.0 or later.
 - Ruby and PHP code is not split into functions yet, and Node, Python and .NET need the setting above. The cost per workload is exact in every language.
 - Memory is priced per workload, not per function, and only when your price sheet says what a GiB costs. Without that, CPU stands for the whole price of a node.
 - NAT gateways, load balancers and the import of cloud invoices are not modelled.

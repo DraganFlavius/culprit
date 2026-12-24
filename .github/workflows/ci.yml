@@ -41,7 +41,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
@@ -59,6 +59,9 @@ jobs:
       - name: Programs in Go, Java, JavaScript, Python and C#
         if: success() || failure()
         run: e2e/languages/run.sh
+      - name: Three incidents at once, on this machine's kernel
+        if: success() || failure()
+        run: e2e/host/run.sh
       - name: Export to a real ClickHouse and a real OpenTelemetry collector
         if: success() || failure()
         run: e2e/export/run.sh
