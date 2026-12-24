@@ -85,7 +85,8 @@ pub struct WorkloadReport {
     pub cores: f64,
     pub cpu_usd_month: f64,
     pub net_usd_month: f64,
-    /// Bytes were counted, not estimated. Only then may traffic be compared.
+    /// Bytes were counted, not estimated, and every destination had been looked up.
+    /// Only then may traffic be compared or teach what is normal.
     #[serde(default = "yes")]
     pub traffic_exact: bool,
     pub usd_month: f64,
@@ -319,12 +320,18 @@ fn one(
     });
 
     let total = cpu_usd + net_usd;
-    let traffic_exact = win.quality.overhead.level < Level::EstimatedNetwork;
+    let counted = win.quality.overhead.level < Level::EstimatedNetwork;
+    let traffic_exact = counted && !w.unsettled;
     let (mut verdict, mut explanation) = verdict(
         &Totals {
             cpu: cpu_usd,
             net: net_usd,
             exact: traffic_exact,
+            why_not: if counted {
+                "some of it went to a node we had just discovered"
+            } else {
+                "it was not counted exactly"
+            },
         },
         &functions,
         &traffic,
@@ -547,6 +554,8 @@ struct Totals {
     cpu: f64,
     net: f64,
     exact: bool,
+    /// Why traffic cannot be compared, when it is not exact.
+    why_not: &'static str,
 }
 
 /// Security first, then cost. Traffic is compared only while it is counted
@@ -579,13 +588,16 @@ fn verdict(
     };
     let exact = now.exact && b.traffic_exact;
     let (total, before, what) = if exact {
-        (now.cpu + now.net, b.usd_month, "cost matches the baseline")
+        let what = "cost matches the baseline".to_string();
+        (now.cpu + now.net, b.usd_month, what)
     } else {
-        (
-            now.cpu,
-            b.cpu_usd_month,
-            "CPU cost matches the baseline, traffic not compared because it was not counted exactly",
-        )
+        let why = if now.exact {
+            "its normal amount is still being learned"
+        } else {
+            now.why_not
+        };
+        let what = format!("CPU cost matches the baseline, traffic not compared because {why}");
+        (now.cpu, b.cpu_usd_month, what)
     };
     let delta = total - before;
     if delta < MIN_DELTA_USD_MONTH || delta < before * REGRESSION {
@@ -911,6 +923,35 @@ mod tests {
         let r = run(w, Some(&base));
         assert_eq!(r.workloads[0].verdict, Verdict::SuspiciousProcess);
         assert_eq!(r.workloads[0].risks[0].pid, 9);
+    }
+
+    #[test]
+    fn traffic_that_gets_a_price_later_did_not_get_more_expensive() {
+        let sent = |class: u16, unsettled: bool| {
+            let mut w = workload(20.0, &[("f", 100)]);
+            w.traffic.insert(class, (1 << 30, 0));
+            w.unsettled = unsettled;
+            w
+        };
+        let unknown = cfg().unknown_zone();
+        let mut b = crate::baseline::Baseline::default();
+        // Two windows before its node was known, then two with a price.
+        for w in [
+            sent(unknown, true),
+            sent(unknown, true),
+            sent(1, false),
+            sent(1, false),
+        ] {
+            b.observe(&run(w, None), 2);
+        }
+        let known = b.known(2);
+        let r = analyze(&cfg(), &win(), &[sent(1, false)], &known);
+        let w = &r.workloads[0];
+        assert!(w.net_usd_month > 100.0);
+        assert_eq!(w.verdict, Verdict::Normal, "{}", w.explanation);
+        // And the window in which it happens accuses nobody either.
+        let r = analyze(&cfg(), &win(), &[sent(1, true)], &known);
+        assert!(r.workloads[0].explanation.contains("just discovered"));
     }
 
     #[test]

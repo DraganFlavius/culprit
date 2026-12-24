@@ -150,9 +150,13 @@ impl Engine {
         })
     }
 
-    /// Learns the zones of nodes that joined since we last looked.
-    fn learn_nodes(&mut self, workloads: &[Workload]) -> Result<()> {
+    /// Learns the zones of nodes that joined since we last looked, and marks the
+    /// workloads whose traffic to them was still without a price.
+    fn learn_nodes(&mut self, workloads: &mut [Workload]) -> Result<()> {
         let unknown = self.probes.unknown_zone();
+        let Some(cluster) = self.collector.cluster() else {
+            return Ok(());
+        };
         let mut unplaced: BTreeMap<IpAddr, u64> = BTreeMap::new();
         for w in workloads {
             for ((class, peer), bytes) in &w.traffic_by_peer {
@@ -160,14 +164,12 @@ impl Engine {
                 let with_port = peer.parse::<SocketAddr>().map(|p| p.ip());
                 if let (true, Ok(ip)) = (*class == unknown, with_port.or_else(|_| peer.parse())) {
                     *unplaced.entry(ip).or_default() += bytes;
+                    w.unsettled |= !cluster.asked_about(ip);
                 }
             }
         }
         let mut largest: Vec<_> = unplaced.into_iter().collect();
         largest.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
-        let Some(cluster) = self.collector.cluster() else {
-            return Ok(());
-        };
         if let Some(all) = cluster.zones() {
             let all = all?;
             self.cfg.learn_cidrs(ranges(&self.cfg, &all));
@@ -206,8 +208,8 @@ impl Engine {
         self.collector.flush(&mut self.probes, &self.cfg)?;
         self.read_until = Instant::now();
         let seconds = (self.read_until - started).as_secs_f64();
-        let workloads = self.collector.take_window(&self.cfg);
-        if let Err(e) = self.learn_nodes(&workloads) {
+        let mut workloads = self.collector.take_window(&self.cfg);
+        if let Err(e) = self.learn_nodes(&mut workloads) {
             self.note = Some(format!("new nodes may be missing: {e:#}"));
         }
         let unknown = self.probes.unknown_zone();
