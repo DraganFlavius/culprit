@@ -42,3 +42,49 @@ spec:
           image: shop:1
           env: [{ name: UNIT, value: "__UNIT__" }]
           command: ["loads", "frontend", "9999"]
+---
+# A mail provider on the internet that the shop reaches through a Service.
+apiVersion: v1
+kind: Service
+metadata: { name: mail, namespace: shop }
+spec: { clusterIP: 10.43.0.50, ports: [{ port: 2525, targetPort: 9000 }] }
+---
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata: { name: mail-1, namespace: shop, labels: { kubernetes.io/service-name: mail } }
+addressType: IPv4
+ports: [{ port: 9000, protocol: TCP }]
+endpoints: [{ addresses: [203.0.113.50], conditions: { ready: true } }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: mailer, namespace: shop }
+spec:
+  selector: { matchLabels: { app: mailer } }
+  template:
+    metadata: { labels: { app: mailer } }
+    spec: { terminationGracePeriodSeconds: 0, containers: [{ name: worker, image: "shop:1", command: ["loads", "reports", "9999", "10.43.0.50", "2525"] }] }
+---
+# A cache on this node, also behind a Service: free of charge.
+apiVersion: v1
+kind: Service
+metadata: { name: cache, namespace: shop }
+spec: { clusterIP: 10.43.0.60, selector: { app: cache }, ports: [{ port: 6379, targetPort: 9000 }] }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: cache, namespace: shop }
+spec:
+  selector: { matchLabels: { app: cache } }
+  template:
+    metadata: { labels: { app: cache } }
+    spec: { terminationGracePeriodSeconds: 0, containers: [{ name: cache, image: "shop:1", command: ["loads", "sink"] }] }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: sessions, namespace: shop }
+spec:
+  selector: { matchLabels: { app: sessions } }
+  template:
+    metadata: { labels: { app: sessions } }
+    spec: { terminationGracePeriodSeconds: 0, containers: [{ name: worker, image: "shop:1", command: ["loads", "reports", "9999", "10.43.0.60", "6379"] }] }

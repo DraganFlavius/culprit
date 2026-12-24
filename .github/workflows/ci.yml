@@ -72,6 +72,18 @@ jobs:
         if: always()
         with: { name: "languages-${{ matrix.os }}", path: "target/languages\ntarget/host\ntarget/k3s\n!target/*/bin\n!target/k3s/shop\n!target/k3s/kubeconfig", retention-days: 14 }
 
+  cilium:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Install, incident, upgrade and removal on k3s with Cilium instead of kube-proxy
+        run: NETWORK=cilium e2e/k3s/run.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: cilium, path: "target/k3s\n!target/k3s/bin\n!target/k3s/shop\n!target/k3s/kubeconfig", retention-days: 14 }
+
   end-to-end:
     runs-on: ubuntu-24.04
     timeout-minutes: 90

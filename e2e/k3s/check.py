@@ -18,7 +18,7 @@ def check(name, ok, seen=""):
 
 healthy, incident, upgraded = load("healthy.json"), load("incident.json"), load("upgraded.json")
 named = {w["name"]: w for w in incident["workloads"]}
-shop = {"shop/checkout/api", "shop/reports/worker", "shop/web/web"}
+shop = {f"shop/{w}" for w in ("cache/cache", "checkout/api", "mailer/worker", "reports/worker", "sessions/worker", "web/web")}
 check("containers have their Kubernetes names", shop <= set(named), sorted(n for n in named if "/" in n)[:12])
 check("nothing is accused while the shop is healthy", all(w["verdict"] == "normal" for w in healthy["workloads"]),
       [(w["name"], w["explanation"]) for w in healthy["workloads"] if w["verdict"] != "normal"])
@@ -37,8 +37,18 @@ for name, r in (("healthy", healthy), ("incident", incident)):
     parts += r["idle_usd_month"] + r["agent_usd_month"]
     whole = r["node_usd_month"]
     check(f"{name}: workloads, agent and idle are the price of the node", parts <= whole * 1.001 and parts > whole * 0.97, f"${parts:.2f} of ${whole:.2f}")
-traffic = {t["class"]: t for t in named["shop/reports/worker"]["traffic"]}
-check("traffic to a public address is priced as internet", traffic.get("internet", {}).get("usd_month", 0) > 0)
+
+
+def classes(name):
+    """Share of the bytes by class, most first."""
+    sent = {t["class"]: t["tx_bytes"] for t in named[name]["traffic"]}
+    return {c: round(n / sum(sent.values()), 3) for c, n in sorted(sent.items(), key=lambda x: -x[1])}
+
+
+for name, where, want in (("reports", "directly", "internet"), ("mailer", "through a Service", "internet"), ("sessions", "through a Service", "same-az")):
+    seen = classes(f"shop/{name}/worker")
+    check(f"traffic {where} is billed where it really goes: {name}", seen.get(want, 0) > 0.99, seen)
+print("      address translation:", incident["quality"].get("nat"), "|", incident["quality"].get("kubernetes"))
 overhead = incident["quality"]["overhead"]
 check("the agent stays below its budget", overhead["probes_percent"] + overhead["daemon_percent"] < 1, overhead)
 check("nothing was lost", not incident["quality"]["lost"], incident["quality"]["lost"])
