@@ -127,8 +127,9 @@ impl Drop for Helper {
 
 #[cfg(not(test))]
 fn command() -> Command {
+    use std::os::unix::process::CommandExt;
     let mut c = Command::new("/proc/self/exe");
-    c.arg(COMMAND);
+    c.arg0("culprit").arg(COMMAND); // what `ps` shows
     c
 }
 
@@ -548,6 +549,10 @@ fn confine() -> Result<()> {
         ok(
             "PR_SET_PDEATHSIG",
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong).into(),
+        )?;
+        ok(
+            "PR_SET_NAME",
+            libc::prctl(libc::PR_SET_NAME, c"culprit-symbols".as_ptr()).into(),
         )?;
         ok(
             "RLIMIT_DATA",
