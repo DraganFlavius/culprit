@@ -31,7 +31,7 @@ function_net_usd   = class_usd × function_bytes_sampled / class_bytes_sampled
 
 The class (same zone, cross zone, cross region, internet or your own) comes from the destination address and the CIDRs in your price sheet. On Kubernetes, node zones are learned from `topology.kubernetes.io/zone`. Cross-zone traffic is billed in both directions, and each node reports its own half.
 
-One stack is taken per 64 KiB. Traffic too small for a sample stays on its own line, `[not sampled]`, so functions always add up to their workload.
+One sample is taken per 64 KiB, at most 40 a second and core. Traffic too small for a sample stays on its own line, `[not sampled]`, so functions always add up to their workload.
 
 ## Comparing with the invoice
 
