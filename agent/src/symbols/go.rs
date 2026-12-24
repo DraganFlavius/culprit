@@ -100,7 +100,7 @@ impl GoTable {
             };
             let line = self.value(lines, f.start, at)?;
             let file = elf.u32(self.units + (unit + u64::try_from(own).ok()?) * 4)?;
-            let path = elf.text(self.files.checked_add(u64::from(file))?, MAX_NAME)?;
+            let path = elf.text(self.files + u64::from(file), MAX_NAME)?;
             let short = path.rsplit('/').next()?;
             (!short.is_empty()).then(|| format!("{short}:{line}"))
         };

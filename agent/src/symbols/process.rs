@@ -11,6 +11,8 @@ use std::{
     rc::Rc,
 };
 
+use super::elf::LIMIT;
+
 /// Small pieces: the structures we follow are, and they lie far apart. A piece
 /// never crosses a page, so it is readable as a whole or not at all.
 const PIECE: usize = 512;
@@ -54,7 +56,7 @@ impl Mappings {
         ))
     }
 
-    fn parse(text: &str) -> Self {
+    pub fn parse(text: &str) -> Self {
         let mut m = Self {
             code: Vec::new(),
             jvm: None,
@@ -184,10 +186,11 @@ impl Memory {
         Some(u32::from_le_bytes(b))
     }
 
+    /// An address, an offset or a size.
     pub fn u64(&mut self, at: u64) -> Option<u64> {
         let mut b = [0; 8];
         self.read(at, &mut b)?;
-        Some(u64::from_le_bytes(b))
+        Some(u64::from_le_bytes(b)).filter(|v| *v < LIMIT)
     }
 
     /// A zero-terminated string of at most 128 bytes.

@@ -412,6 +412,11 @@ fn main() -> ExitCode {
             println!("culprit {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
+        Some(symbols::native::COMMAND) => {
+            // Nobody reads what this process would print. It ends with the agent.
+            let end = symbols::native::serve();
+            return end.map_or(ExitCode::FAILURE, |()| ExitCode::SUCCESS);
+        }
         Some("--help") => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -420,10 +425,7 @@ fn main() -> ExitCode {
     }
     let result = run();
     if std::env::var_os("CULPRIT_MEMORY").is_some() {
-        eprintln!(
-            "peak memory {:.1} MiB",
-            governor::usage().ru_maxrss as f64 / 1024.0
-        );
+        eprintln!("peak memory {:.1} MiB", governor::peak_mib());
     }
     match result {
         Ok(()) => ExitCode::SUCCESS,

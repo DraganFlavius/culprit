@@ -10,8 +10,11 @@
 
 mod cfi;
 mod elf;
+#[cfg(test)]
+mod fuzz;
 mod go;
 mod jvm;
+pub mod native;
 mod perfmap;
 mod process;
 mod walk;
@@ -24,18 +27,11 @@ use std::{
     rc::Rc,
 };
 
-use blazesym::{
-    symbolize::{
-        source::{Process, Source},
-        Input, Symbolizer,
-    },
-    Pid,
-};
-
 use cfi::Cfi;
 use elf::Elf;
 use go::GoTable;
 use jvm::{JavaCode, JavaFrame, JavaMethod, Jvm};
+use native::{Native, Subject};
 use perfmap::PerfMap;
 use process::{Mappings, Memory, Region};
 use walk::Interpreted;
@@ -139,15 +135,24 @@ enum Place {
 
 /// What one file tells about its code.
 struct Binary {
+    subject: Subject,
     go: Option<GoTable>,
     cfi: Option<RefCell<Cfi>>,
+}
+
+/// Addresses in one file, and where in it they are.
+struct Unnamed {
+    path: Rc<str>,
+    binary: Rc<Binary>,
+    origin: Origin,
+    code: Vec<(u64, u64)>,
 }
 
 /// Device, inode and time of change.
 type Identity = (u64, u64, i64);
 
 pub struct Symbols {
-    native: Symbolizer,
+    native: Native,
     targets: HashMap<u32, Target>,
     /// One per file, however many processes use it, and when it was last needed.
     binaries: HashMap<Identity, (Rc<Binary>, u32)>,
@@ -171,7 +176,7 @@ const LOOK_AGAIN: u8 = 4;
 impl Symbols {
     pub fn new(java: bool) -> Self {
         Self {
-            native: Symbolizer::builder().enable_inlined_fns(true).build(),
+            native: Native::new(),
             targets: HashMap::new(),
             binaries: HashMap::new(),
             vdso: vdso().map(RefCell::new),
@@ -192,6 +197,7 @@ impl Symbols {
             t.current = false;
             t.again = LOOK_AGAIN;
         }
+        self.native.new_round();
         let round = self.round;
         self.binaries.retain(|_, (b, used)| {
             Rc::strong_count(b) > 1 || round.wrapping_sub(*used) <= KEEP_OPEN
@@ -384,8 +390,9 @@ impl Symbols {
             let identity = (meta.dev(), meta.ino(), meta.ctime());
             let known = self.binaries.entry(identity);
             let (binary, used) = known.or_insert_with(|| {
-                let elf = Elf::open(file).map(Rc::new);
+                let elf = file.try_clone().ok().and_then(Elf::open).map(Rc::new);
                 let binary = Binary {
+                    subject: Subject::new(file),
                     go: elf.clone().filter(|_| own).and_then(GoTable::open),
                     cfi: elf.and_then(Cfi::open).map(RefCell::new),
                 };
@@ -410,7 +417,8 @@ impl Symbols {
             t.fixed = HashMap::new();
             t.moved = HashMap::new();
         }
-        let mut native = Vec::new();
+        // Code that only symbols can name, by the file it is in.
+        let mut native: HashMap<u64, Unnamed> = HashMap::new();
         for at in missing {
             let Some(region) = t.region(at) else {
                 continue; // not code
@@ -430,60 +438,59 @@ impl Symbols {
                 t.fixed.insert(at, Frame::unnamed("vdso", Origin::Library));
                 continue;
             }
-            let own = *region.path == *t.exe;
-            let go = self.binary(t, &region).filter(|_| own);
+            let origin = if *region.path == *t.exe {
+                Origin::Program
+            } else {
+                Origin::Library
+            };
+            let Some(binary) = self.binary(t, &region) else {
+                t.fixed.insert(at, Frame::unnamed(&file, origin));
+                continue;
+            };
             let offset = at - region.start + region.offset;
-            match go.and_then(|b| b.go.as_ref()?.find(offset)) {
-                Some(f) => {
-                    let frame = Frame {
-                        app: !go::is_standard(&f.name),
-                        name: f.name,
-                        location: f.location,
-                        file,
-                        origin: Origin::Go,
-                    };
-                    t.fixed.insert(at, frame);
-                }
-                None => native.push((at, own, file)),
+            let go = binary.go.as_ref().filter(|_| origin == Origin::Program);
+            if let Some(f) = go.and_then(|go| go.find(offset)) {
+                let frame = Frame {
+                    app: !go::is_standard(&f.name),
+                    name: f.name,
+                    location: f.location,
+                    file,
+                    origin: Origin::Go,
+                };
+                t.fixed.insert(at, frame);
+                continue;
             }
+            native
+                .entry(region.start)
+                .or_insert_with(|| Unnamed {
+                    path: region.path.clone(),
+                    binary,
+                    origin,
+                    code: Vec::new(),
+                })
+                .code
+                .push((at, offset));
         }
-        if native.is_empty() {
-            return;
-        }
-        // All at once is cheapest. But one file we cannot read fails the whole
-        // call, so then every file stands on its own.
-        let name = |some: &[(u64, bool, String)]| {
-            let addresses: Vec<u64> = some.iter().map(|n| n.0).collect();
-            names(&self.native, t.tgid, &addresses)
-        };
-        let found = match name(&native) {
-            Some(names) => native.into_iter().zip(names).collect(),
-            None => {
-                native.sort_by(|a, b| a.2.cmp(&b.2));
-                let mut found = Vec::new();
-                for some in native.chunk_by(|a, b| a.2 == b.2) {
-                    let names =
-                        name(some).unwrap_or_else(|| vec![(String::new(), None); some.len()]);
-                    found.extend(some.iter().cloned().zip(names));
+        for n in native.into_values() {
+            let file = file_name(&n.path);
+            let offsets: Vec<u64> = n.code.iter().map(|c| c.1).collect();
+            let Some(names) = self.native.names(&n.path, &n.binary.subject, &offsets) else {
+                // Not now, but perhaps in the next round.
+                for (at, _) in n.code {
+                    t.moving.insert(at, vec![Frame::unnamed(&file, n.origin)]);
                 }
-                found
-            }
-        };
-        for ((at, own, file), (name, location)) in found {
-            t.fixed.insert(
-                at,
-                Frame {
-                    app: own && !name.is_empty() && !is_runtime(&name),
+                continue;
+            };
+            for ((at, _), (name, location)) in n.code.into_iter().zip(names) {
+                let frame = Frame {
+                    app: n.origin == Origin::Program && !name.is_empty() && !is_runtime(&name),
                     name,
                     location,
-                    file,
-                    origin: if own {
-                        Origin::Program
-                    } else {
-                        Origin::Library
-                    },
-                },
-            );
+                    file: file.clone(),
+                    origin: n.origin,
+                };
+                t.fixed.insert(at, frame);
+            }
         }
     }
 }
@@ -642,7 +649,7 @@ impl Target {
 }
 
 /// The kernel's code in every process is the same as in ours.
-fn vdso() -> Option<Cfi> {
+fn vdso_image() -> Vec<u8> {
     // SAFETY: only asks the C library for a number.
     let base = unsafe { libc::getauxval(libc::AT_SYSINFO_EHDR) };
     let mut memory = Memory::new(std::process::id());
@@ -654,43 +661,11 @@ fn vdso() -> Option<Cfi> {
         }
         image.extend_from_slice(&page);
     }
-    Cfi::open(Rc::new(Elf::from_memory(image)?))
+    image
 }
 
-/// Function and place of each address in a file, from its symbols.
-fn names(
-    symbolizer: &Symbolizer,
-    tgid: u32,
-    addresses: &[u64],
-) -> Option<Vec<(String, Option<String>)>> {
-    // map_files also resolves deleted binaries but needs CAP_CHECKPOINT_RESTORE;
-    // the plain path is enough for everything else. Debug information may be
-    // broken or packed in a way we cannot read; names do not depend on it.
-    let ways = [(true, true), (false, true), (true, false), (false, false)];
-    let results = ways.into_iter().find_map(|(map_files, debug_syms)| {
-        let mut p = Process::new(Pid::from(tgid));
-        p.map_files = map_files;
-        p.debug_syms = debug_syms;
-        p.perf_map = false; // ours is bounded and stays inside the container
-        let source = Source::Process(p);
-        symbolizer
-            .symbolize(&source, Input::AbsAddr(addresses))
-            .ok()
-    })?;
-    let named = results.iter().map(|found| {
-        // The emitted function, not a helper inlined into it: that is the unit a
-        // developer can find, profile and fix.
-        let Some(s) = found.as_sym() else {
-            return (String::new(), None);
-        };
-        let place = s.code_info.as_deref().map(|c| {
-            let file = c.file.to_string_lossy();
-            c.line
-                .map_or_else(|| file.to_string(), |l| format!("{file}:{l}"))
-        });
-        (s.name.to_string(), place)
-    });
-    Some(named.collect())
+fn vdso() -> Option<Cfi> {
+    Cfi::open(Rc::new(Elf::from_memory(vdso_image())?))
 }
 
 fn java_frame(m: JavaMethod) -> Frame {

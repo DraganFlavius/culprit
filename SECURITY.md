@@ -30,6 +30,11 @@ It is a trusted node component: with the access below, whoever controls the agen
 
 Not used: privileged mode, `CAP_SYS_ADMIN`, any write to the Kubernetes API, any listening port.
 
+**A container cannot stop the agent with a broken program.** Naming functions means reading files that belong to others.
+
+- Symbols and debug information are read by a separate process without capabilities. Its system calls are limited to reading what it is given; it cannot start programs, open connections or write files. It may use 256 MiB of memory and 10 seconds per file. If a file ends it, that file goes without source lines, or without names, and measuring continues. The agent's log names the file.
+- The other readers (Go's tables, frame tables, a JVM's structures, perf maps) are written in safe Rust, read with a limit on every size and loop, and are tested with inputs damaged at random.
+
 ## What it records
 
 | Recorded | Never read |

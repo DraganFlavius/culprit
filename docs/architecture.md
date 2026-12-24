@@ -52,6 +52,8 @@ flowchart LR
 
 **Name functions without touching the program.** No agent inside the process, no signal, no pause. Go's names come from the table its runtime needs anyway, Java's from the structures the JVM publishes for its own debugger, the rest from files. All of it is untrusted input: every read may fail, every loop and buffer has a limit, and paths are opened inside the container's own root.
 
+**Read symbols in a process of its own.** The library that reads symbols and DWARF maps files into memory and trusts the sizes they state. A file cut short at the wrong moment, or 16 KB that claim to unpack to 32 TB, end the process that reads them. So a helper without any rights reads them. It gets open files, not paths, and when one ends it, only that file has fewer details.
+
 **Alarm rarely.** A cost change must last three windows, so a rollout or a cron job alarms nobody. An attack is reported at once. Work done by the container runtime itself is never called a regression.
 
 **Lose nothing silently.** A failed map insert is counted and shown. Exports go to disk first, survive an outage of the database, and are sent before the agent exits.

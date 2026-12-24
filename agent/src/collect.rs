@@ -22,7 +22,7 @@ use crate::{
     k8s::Cluster,
     net::address,
     probes::{cgroup_root, Probes, SignalKind},
-    symbols::{Function, Registers, Snapshot, Symbols},
+    symbols::{native::is_ours, Function, Registers, Snapshot, Symbols},
 };
 
 pub const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -149,7 +149,7 @@ impl Collector {
     /// still there to be identified.
     pub fn poll(&mut self, probes: &mut Probes) {
         for s in probes.poll_signals() {
-            if s.tgid == std::process::id() {
+            if is_ours(s.tgid) {
                 continue;
             }
             match s.kind {
@@ -192,14 +192,17 @@ impl Collector {
 
     /// Returns where another piece of the stack would have led to the owner.
     fn sample(&mut self, s: &abi::SampleHead, calls: &[u64], stack: [&[u8]; 2]) -> Option<u32> {
+        let ours = is_ours(s.tgid);
+        // The helper is part of the agent.
+        let tgid = if ours { std::process::id() } else { s.tgid };
         let mut deeper = None;
         let from = s.sp.wrapping_sub(abi::SAMPLE_BELOW.into());
         let f = if calls.is_empty() && stack[0].is_empty() {
             Function::group("kernel")
-        } else if s.tgid == std::process::id() {
+        } else if ours {
             Function::group("culprit") // no report shows what we do
         } else {
-            let exe = self.evidence(s.tgid, s.cgroup).exe.clone();
+            let exe = self.evidence(tgid, s.cgroup).exe.clone();
             let thread = s.thread.split(|c| *c == 0).next();
             let seen = Snapshot {
                 registers: Registers {
@@ -218,7 +221,7 @@ impl Collector {
                     .unwrap_or(""),
                 ..Default::default()
             };
-            let owner = self.symbols.owner(s.tgid, &exe, &seen);
+            let owner = self.symbols.owner(tgid, &exe, &seen);
             deeper = owner.missed.and_then(|at| {
                 let at = u32::try_from(at.checked_sub(from)?).ok()?;
                 // Right behind the first piece if that covers it, so that several
@@ -236,7 +239,7 @@ impl Collector {
         let w = self.window.entry(s.cgroup).or_default();
         if s.kind == abi::SAMPLE_CPU {
             w.samples += s.weight;
-            let p = w.processes.entry(s.tgid).or_default();
+            let p = w.processes.entry(tgid).or_default();
             p.samples += s.weight;
             p.functions.entry(f).or_default().add(s.weight);
             return deeper;

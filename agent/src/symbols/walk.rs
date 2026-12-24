@@ -4,7 +4,10 @@
 
 use std::cell::Cell;
 
-use super::cfi::{Base, Rule, Saved};
+use super::{
+    cfi::{Base, Rule, Saved},
+    elf::LIMIT,
+};
 
 /// The registers a caller is found by.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -56,7 +59,11 @@ fn plain(address: u64) -> u64 {
 }
 
 impl Snapshot<'_> {
+    /// Finds nothing at an address so large that adding to it could overflow.
     pub fn word(&self, address: u64) -> Option<u64> {
+        if address >= LIMIT {
+            return None;
+        }
         let found = self.stack.iter().find_map(|(from, bytes)| {
             let at = usize::try_from(address.checked_sub(*from)?).ok()?;
             bytes.get(at..at.checked_add(8)?)

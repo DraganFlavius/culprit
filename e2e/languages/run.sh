@@ -30,6 +30,7 @@ java-25      eclipse-temurin:25
 java-21-musl eclipse-temurin:21-alpine
 java-21-bare eclipse-temurin:21
 cpp-12       gcc:12
+cpp-hostile  gcc:12
 rust         rust:1-slim-bookworm
 node-20      node:20-slim
 node-22      node:22-slim
@@ -76,6 +77,10 @@ start() { # name image; the program is built inside the image, then runs there
     java-*)
       env=(-e "JAVA_TOOL_OPTIONS=$java")
       build="javac -d /tmp /src/Shop.java" run="java -cp /tmp Shop $peer" ;;
+    # Debug information made to end whoever unpacks it. Its functions still count.
+    cpp-hostile)
+      build="g++ -O2 -g -gz=zlib -pthread -o /tmp/shop /src/shop.cpp && perl /src/bomb.pl /tmp/shop"
+      run="/tmp/shop $peer" ;;
     cpp-*) build="g++ -O2 -fomit-frame-pointer -pthread -o /tmp/shop /src/shop.cpp" run="/tmp/shop $peer" ;;
     rust*) build="rustc -O -C force-frame-pointers=no -o /tmp/shop /src/shop.rs" run="/tmp/shop $peer" ;;
     node-*) env=(-e "NODE_OPTIONS=$node") build=true run="node /src/shop.js $peer" ;;
@@ -114,7 +119,7 @@ while mapfile -t batch < <(head -n 3 <<<"$programs"); [ -n "${batch[0]}" ]; do
     echo "$name $(docker inspect -f '{{.Id}}' "$name")" >> "$out/containers"
   done
   sleep 25 # rarely called methods are compiled late
-  sudo target/release/culprit report --prices "$out/prices.toml" --seconds 15 --out "$out/${names[0]}" >/dev/null
+  sudo target/release/culprit report --prices "$out/prices.toml" --seconds 15 --out "$out/${names[0]}" 2>&1 >/dev/null | tee -a "$out/agent.log"
   for name in "${names[@]}"; do
     docker logs "$name" > "$out/$name.log" 2>&1
     docker rm -f "$name" >/dev/null

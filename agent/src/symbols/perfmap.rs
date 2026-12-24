@@ -108,6 +108,13 @@ impl PerfMap {
     }
 }
 
+#[cfg(test)]
+pub fn try_line(line: &[u8]) {
+    if let Some((_, _, name)) = split(line) {
+        frame(&String::from_utf8_lossy(name));
+    }
+}
+
 /// "7f12ab340c60 3f0 name of the function"
 fn split(line: &[u8]) -> Option<(u64, u64, &[u8])> {
     let mut parts = line.splitn(3, |b| *b == b' ');

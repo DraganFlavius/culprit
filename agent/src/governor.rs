@@ -7,7 +7,10 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use crate::probes::{Knobs, Probes};
+use crate::{
+    probes::{Knobs, Probes},
+    symbols::native,
+};
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 #[serde(rename_all = "snake_case")]
@@ -204,30 +207,44 @@ impl Governor {
     }
 }
 
-pub fn usage() -> libc::rusage {
+/// Of this process, or of the helpers it has had.
+fn usage(who: libc::c_int) -> libc::rusage {
     // SAFETY: getrusage fills the zeroed struct we own.
     unsafe {
         let mut u: libc::rusage = std::mem::zeroed();
-        libc::getrusage(libc::RUSAGE_SELF, &mut u);
+        libc::getrusage(who, &mut u);
         u
     }
 }
 
-/// Memory this process holds now.
+/// Memory we and our helper hold now.
 pub fn resident_gib() -> f64 {
-    let pages = std::fs::read_to_string("/proc/self/statm")
-        .ok()
-        .and_then(|s| s.split(' ').nth(1)?.parse::<f64>().ok())
-        .unwrap_or(0.0);
+    let pages = |pid: u32| {
+        std::fs::read_to_string(format!("/proc/{pid}/statm"))
+            .ok()
+            .and_then(|s| s.split(' ').nth(1)?.parse::<f64>().ok())
+            .unwrap_or(0.0)
+    };
+    let pages = pages(std::process::id()) + native::helper().map_or(0.0, pages);
     // SAFETY: only asks the C library for a number.
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as f64;
     pages * page / crate::collect::GIB
 }
 
+/// The most memory we and a helper have held.
+pub fn peak_mib() -> f64 {
+    let kib = |who| usage(who).ru_maxrss as f64;
+    let helper = kib(libc::RUSAGE_CHILDREN).max(native::peak_kib());
+    (kib(libc::RUSAGE_SELF) + helper) / 1024.0
+}
+
 fn own_cpu_seconds() -> f64 {
-    let u = usage();
     let s = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
-    s(u.ru_utime) + s(u.ru_stime)
+    let ended = [libc::RUSAGE_SELF, libc::RUSAGE_CHILDREN].map(|who| {
+        let u = usage(who);
+        s(u.ru_utime) + s(u.ru_stime)
+    });
+    ended.iter().sum::<f64>() + native::cpu_seconds()
 }
 
 #[cfg(test)]

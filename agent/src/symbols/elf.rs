@@ -28,6 +28,10 @@ pub struct Part {
 const PT_LOAD: u32 = 1;
 const MAX_HEADERS: u16 = 4096;
 
+/// No address, offset or size in a program is this large. Whoever reads one from
+/// outside checks it once, and may then add a few of them without overflow.
+pub const LIMIT: u64 = 1 << 56;
+
 impl Elf {
     pub fn open(file: File) -> Option<Self> {
         Self::new(Source::File(file))
@@ -59,14 +63,15 @@ impl Elf {
         u16::from_le_bytes([self.header[at], self.header[at + 1]])
     }
 
-    fn long(&self, at: usize) -> u64 {
-        u64::from_le_bytes(std::array::from_fn(|i| self.header[at + i]))
+    fn long(&self, at: usize) -> Option<u64> {
+        let v = u64::from_le_bytes(std::array::from_fn(|i| self.header[at + i]));
+        (v < LIMIT).then_some(v)
     }
 
     pub fn segments(&self, kind: u32) -> impl Iterator<Item = Part> + '_ {
         let (at, size) = (self.long(32), u64::from(self.half(54)));
         (0..self.half(56).min(MAX_HEADERS)).filter_map(move |i| {
-            let h = at.checked_add(u64::from(i) * size)?;
+            let h = at? + u64::from(i) * size;
             (self.u32(h)? == kind).then_some(())?;
             Some(Part {
                 offset: self.u64(h + 8)?,
@@ -78,15 +83,15 @@ impl Elf {
 
     /// The first section with one of these names.
     pub fn section(&self, names: &[&str]) -> Option<Part> {
-        let (at, size, count) = (self.long(40), self.half(58), self.half(60));
+        let (at, size, count) = (self.long(40)?, self.half(58), self.half(60));
         if size != 64 {
             return None;
         }
-        let header = |i: u16| at.checked_add(u64::from(i) * 64);
-        let strings = self.u64(header(self.half(62))? + 24)?;
+        let header = |i: u16| at + u64::from(i) * 64;
+        let strings = self.u64(header(self.half(62)) + 24)?;
         (0..count.min(MAX_HEADERS)).find_map(|i| {
-            let h = header(i)?;
-            let name = self.text(strings.checked_add(u64::from(self.u32(h)?))?, 64)?;
+            let h = header(i);
+            let name = self.text(strings + u64::from(self.u32(h)?), 64)?;
             names.contains(&name.as_str()).then_some(())?;
             Some(Part {
                 address: self.u64(h + 16)?,
@@ -137,8 +142,11 @@ impl Elf {
         self.array(at).map(u32::from_le_bytes)
     }
 
+    /// An address, an offset or a size.
     pub fn u64(&self, at: u64) -> Option<u64> {
-        self.array(at).map(u64::from_le_bytes)
+        self.array(at)
+            .map(u64::from_le_bytes)
+            .filter(|v| *v < LIMIT)
     }
 
     /// A zero-terminated string, if it ends within `max` bytes.

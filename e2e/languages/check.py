@@ -66,5 +66,8 @@ for name in containers:
     if not good:
         for f in w["functions"][:8]:
             print(f"       cpu {f['usd_month'] / cpu:6.1%}  net {f['net_usd_month'] / net:6.1%}  {f['name']}  {f['location'] or ''}")
+if "cpp-hostile" in containers:
+    said = (out / "agent.log").read_text().count("ended the helper")
+    check("a program made to end its reader ended only the helper", said == 1, f"{said} times")
 print("FAILED" if failed else "passed", f"({len(containers)} programs)")
 sys.exit(bool(failed))

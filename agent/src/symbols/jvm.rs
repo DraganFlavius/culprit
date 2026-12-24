@@ -10,7 +10,10 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result};
 
-use super::{process::Memory, walk::Interpreted};
+#[cfg(test)]
+pub mod invented;
+
+use super::{elf::LIMIT, process::Memory, walk::Interpreted};
 
 /// Offsets of the fields we follow, as this JVM published them.
 #[derive(Debug)]
@@ -155,6 +158,8 @@ pub struct JavaMethod {
 
 const MAX_ENTRIES: u64 = 20_000;
 const MAX_HEAPS: u32 = 16;
+/// No structure is larger, so no offset or size in the tables can be.
+const MAX_STRUCTURE: u64 = 1 << 20;
 /// The compiler stops inlining long before this.
 const MAX_INLINED: usize = 64;
 
@@ -168,12 +173,17 @@ impl Jvm {
                 .with_context(|| format!("no symbol {name}"))
         };
         let table = variable("gHotSpotVMStructs")?;
+        let types = variable("gHotSpotVMTypes")?;
+        let mut variable = |name: &str| {
+            let small = variable(name)?;
+            anyhow::ensure!(small < MAX_STRUCTURE, "{name} is {small}");
+            Ok(small)
+        };
         let stride = variable("gHotSpotVMStructEntryArrayStride")?;
         let type_at = variable("gHotSpotVMStructEntryTypeNameOffset")?;
         let field_at = variable("gHotSpotVMStructEntryFieldNameOffset")?;
         let offset_at = variable("gHotSpotVMStructEntryOffsetOffset")?;
         let address_at = variable("gHotSpotVMStructEntryAddressOffset")?;
-        let types = variable("gHotSpotVMTypes")?;
         let type_stride = variable("gHotSpotVMTypeEntryArrayStride")?;
         let type_name = variable("gHotSpotVMTypeEntryTypeNameOffset")?;
         let type_size = variable("gHotSpotVMTypeEntrySizeOffset")?;
@@ -182,7 +192,7 @@ impl Jvm {
         let mut fields: HashMap<(String, String), (u64, u64)> = HashMap::new();
         let mut read_fields = || {
             for i in 0..MAX_ENTRIES {
-                let entry = table.checked_add(i.checked_mul(stride)?)?;
+                let entry = table + i * stride;
                 let name = m.u64(entry + type_at)?;
                 if name == 0 {
                     break;
@@ -193,6 +203,7 @@ impl Jvm {
                 }
                 let field = m.u64(entry + field_at)?;
                 let value = (m.u64(entry + offset_at)?, m.u64(entry + address_at)?);
+                (value.0 < MAX_STRUCTURE).then_some(())?;
                 fields.insert((ty, m.text(field)?), value);
             }
             Some(())
@@ -201,14 +212,16 @@ impl Jvm {
         let mut sizes: HashMap<String, u64> = HashMap::new();
         let mut read_sizes = || {
             for i in 0..MAX_ENTRIES {
-                let entry = types.checked_add(i.checked_mul(type_stride)?)?;
+                let entry = types + i * type_stride;
                 let name = m.u64(entry + type_name)?;
                 if name == 0 {
                     break;
                 }
                 let ty = m.text(name)?;
                 if SIZED.contains(&ty.as_str()) {
-                    sizes.insert(ty, m.u64(entry + type_size)?);
+                    let size = m.u64(entry + type_size)?;
+                    (size < MAX_STRUCTURE).then_some(())?;
+                    sizes.insert(ty, size);
                 }
             }
             Some(())
@@ -394,8 +407,11 @@ impl Jvm {
     /// The method an interpreter frame points at. The pointer comes from a stack,
     /// so it can be anything.
     pub fn interpreted(&self, m: &mut Memory, i: &Interpreted) -> Option<JavaMethod> {
-        let details = m.u64(i.method.checked_add(self.const_method)?)?;
-        let start = details.checked_add(self.code)?;
+        if i.method >= LIMIT {
+            return None;
+        }
+        let details = m.u64(i.method + self.const_method)?;
+        let start = details + self.code;
         let size = u64::from(m.u16(details + self.code_size)?);
         let into = i.code.iter().find_map(|c| {
             let into = c.checked_sub(start)?;
@@ -537,8 +553,8 @@ impl Jvm {
                     line = line.wrapping_add(signed()?);
                 }
                 b => {
-                    at += i32::from(b >> 3);
-                    line += i32::from(b & 7);
+                    at = at.wrapping_add(i32::from(b >> 3));
+                    line = line.wrapping_add(i32::from(b & 7));
                 }
             }
             if i64::from(at) <= i64::from(bci) && best.is_none_or(|(b, _)| at >= b) {
@@ -597,7 +613,7 @@ impl Jvm {
     fn symbol(&self, m: &mut Memory, at: u64) -> Option<String> {
         let n = usize::from(m.u16(at + self.symbol_length)?);
         let mut b = vec![0; n.min(256)];
-        m.read(at.checked_add(self.symbol_body)?, &mut b)?;
+        m.read(at + self.symbol_body, &mut b)?;
         let text = String::from_utf8_lossy(&b).into_owned();
         // Anything else means that we followed a pointer to nowhere.
         (!text.is_empty() && !text.contains(char::is_control)).then_some(text)
@@ -720,6 +736,9 @@ impl Exports {
             } else {
                 bias.wrapping_add(value)
             };
+            if at >= LIMIT {
+                continue;
+            }
             match tag {
                 0 => break,
                 4 => classic = Some(at),
@@ -773,7 +792,7 @@ impl Exports {
         let table = hash + 16 + u64::from(bloom) * 8;
         let chain = table + u64::from(buckets) * 4;
         let start = m.u32(table + u64::from(h.checked_rem(buckets)?) * 4)?;
-        for i in (start..).take(4096) {
+        for i in (0..4096).map(|n| start.wrapping_add(n)) {
             let seen = m.u32(chain + u64::from(i.checked_sub(first)?) * 4)?;
             if seen | 1 == h | 1 {
                 if let Some(address) = self.symbol(m, i, name) {
