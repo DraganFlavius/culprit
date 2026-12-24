@@ -7,6 +7,7 @@
 # image it then uses. Without it this checkout is built and installed.
 # NETWORK=cilium: Cilium in place of flannel and kube-proxy, as many managed
 # clusters have it.
+# KUBERNETES=oldest: the oldest version that the chart accepts, on x86.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 out=$PWD/target/k3s
@@ -16,6 +17,7 @@ case $(uname -m) in
   x86_64) arch=amd64 binary=k3s sum=efa953454c8f7bf8d9d35c2dad2a76c9bdaac6860d60361629a3a2719009876b ;;
   aarch64) arch=arm64 binary=k3s-arm64 sum=5a4e4e76ddacb7997384746992439b9a75ed930d8d2b9caf1938571d416d8a0e ;;
 esac
+[ "${KUBERNETES:-}" != oldest ] || k3s=v1.25.16+k3s4 sum=6e35d44f6b026c30537e22c9033dd1c959b8ea9714795ce688f7baadf445eacc
 export KUBECONFIG=$out/kubeconfig PATH=$out/bin:$PATH
 sudo rm -rf "$out" "$state"
 mkdir -p "$out/bin" "$out/shop"

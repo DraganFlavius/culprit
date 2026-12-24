@@ -1,6 +1,7 @@
 # Same version as rust-toolchain.toml. Images are pinned by digest; Dependabot moves both.
-FROM rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS build
-RUN apt-get update && apt-get install -y --no-install-recommends clang libbpf-dev linux-libc-dev
+# Debian 12, whose C library is old enough: what is built with it starts on RHEL 9 too.
+FROM rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS build
+RUN apt-get update && apt-get install -y --no-install-recommends clang-19 libbpf-dev linux-libc-dev && ln -s clang-19 /usr/bin/clang
 WORKDIR /src
 COPY . .
 RUN cargo build --release --locked && cp target/release/culprit /culprit

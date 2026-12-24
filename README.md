@@ -67,7 +67,7 @@ How it works, what each setting costs, and what to do when a name is missing: [d
 
 ## Known limits
 
-- Tested end to end on x86_64 with the stock kernels of Ubuntu 22.04 and 24.04 (5.15 and 6.8) and of RHEL 9 (5.14 with newer eBPF, as built by AlmaLinux), and on x86 and ARM with Linux 7.0. On Kubernetes with upstream components on x86, and with k3s under systemd on x86 and ARM; not yet on a managed service such as EKS, GKE or AKS, nor on nodes that enforce SELinux. Needs BTF, cgroup v2 and Linux 5.15 or later or RHEL 9; on ARM, 6.0 or later.
+- Tested end to end on x86_64 with the stock kernels of Ubuntu 22.04 and 24.04 (5.15 and 6.8) and of RHEL 9 (5.14 with newer eBPF, as built by AlmaLinux), and on x86 and ARM with Linux 7.0. On Kubernetes with upstream components on x86, and with k3s under systemd: version 1.36 on x86 and ARM, 1.25 on x86; not yet on a managed service such as EKS, GKE or AKS, nor on nodes that enforce SELinux. Needs BTF, cgroup v2 and Linux 5.15 or later or RHEL 9; on ARM, 6.0 or later.
 - Ruby and PHP code is not split into functions yet, and Node, Python and .NET need the setting above. The cost per workload is exact in every language.
 - Memory is priced per workload, not per function, and only when your price sheet says what a GiB costs. Without that, CPU stands for the whole price of a node.
 - NAT gateways, load balancers and the import of cloud invoices are not modelled.
