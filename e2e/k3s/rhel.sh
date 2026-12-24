@@ -36,6 +36,7 @@ in_vm "cat > $policy" < "$vm/$policy"
 in_vm "sudo dnf install -y -q tar bpftool audit ./$policy" >/dev/null
 in_vm "rpm -q k3s-selinux && [ \"\$(getenforce)\" = Enforcing ] && grep PRETTY /etc/os-release && uname -r"
 tar -c deploy config e2e target/k3s | in_vm "mkdir culprit && tar -x -C culprit"
+rm target/k3s/images.tar
 status=0
 in_vm "cd culprit && STEP=test e2e/k3s/run.sh" || status=$?
 in_vm "cd culprit/target/k3s && tar -c *.json *.txt *.log" | tar -x -C target/k3s || true

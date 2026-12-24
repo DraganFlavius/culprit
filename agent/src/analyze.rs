@@ -1002,13 +1002,23 @@ mod tests {
         let busy = run(named(workload(40.0, &[("init", 200)])), Some(&base));
         assert_eq!(busy.workloads[0].verdict, Verdict::Normal);
         assert!(busy.workloads[0].explanation.contains("init explains"));
-        let host = |mut w: Workload| {
-            w.name = "(host)".into();
-            w
-        };
-        let calm = run(host(workload(1.0, &[("kswapd", 5)])), None);
-        let busy = run(host(workload(40.0, &[("kswapd", 200)])), Some(&calm));
-        assert_eq!(busy.workloads[0].verdict, Verdict::Normal);
+        for (name, verdict) in [
+            ("(host)", Verdict::Normal),
+            ("user.slice/user-0.slice/session-8.scope", Verdict::Normal),
+            (
+                "user.slice/user-0.slice/user@0.service/app",
+                Verdict::CodeRegression,
+            ),
+            ("shop/web/session-8.scope", Verdict::CodeRegression),
+        ] {
+            let on_node = |mut w: Workload| {
+                w.name = name.into();
+                w
+            };
+            let calm = run(on_node(workload(1.0, &[("work", 5)])), None);
+            let busy = run(on_node(workload(40.0, &[("work", 200)])), Some(&calm));
+            assert_eq!(busy.workloads[0].verdict, verdict, "{name}");
+        }
         let mut w = named(workload(40.0, &[("init", 200)]));
         w.processes.get_mut(&7).unwrap().exe = "/memfd:x (deleted)".into();
         w.processes.get_mut(&7).unwrap().bpf_loads = 1;

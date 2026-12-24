@@ -28,8 +28,9 @@ for t in told:
     print("     ", t["workload"], t["from"], "->", t["to"], t["explanation"])
     print("        ", *(f"{r['exe']}: {r['reasons']}" for r in named.get(t["workload"], {"risks": []})["risks"][:2]))
 said = {(t["workload"], t["to"]) for t in told}
-# Other services of this machine have their own life: this script runs in one.
-in_pods = {s for s in said if s[0].split("/")[0] in ("shop", "kube-system", "culprit", "default")}
+# Other services of this machine have their own life: this script runs in one. If it
+# runs in somebody's login, that is no release that went wrong.
+in_pods = {s for s in said if s[0].split("/")[0] in ("shop", "kube-system", "culprit", "default", "user.slice")}
 check("the attacker is found in its pod", ("shop/web/web", "suspicious_process") in said)
 why = " ".join(x for r in named["shop/web/web"]["risks"] for x in r["reasons"])
 check("with all that it did", "serviceaccount/token" in why and "mining-pool" in why, why)

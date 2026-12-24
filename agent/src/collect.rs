@@ -103,9 +103,17 @@ const POD_RUNTIME: &str = "(pod)";
 const HOST: &str = "(host)";
 
 /// Whether a workload is part of the machine, not somebody's application: it gets
-/// busy with every container that starts, and nobody can roll it back.
+/// busy with every container that starts, or with what a person who is logged in
+/// types, and nobody can roll it back.
 pub fn is_system(workload: &str) -> bool {
-    workload == HOST || starts_containers(workload)
+    workload == HOST || starts_containers(workload) || is_login(workload)
+}
+
+/// `user.slice/user-1000.slice/session-8.scope`. Services of a user are not meant:
+/// rootless containers run there.
+fn is_login(workload: &str) -> bool {
+    let last = workload.rsplit('/').next().unwrap_or(workload);
+    workload.starts_with("user.slice/") && last.starts_with("session-") && last.ends_with(".scope")
 }
 
 pub fn starts_containers(workload: &str) -> bool {
