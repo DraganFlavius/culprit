@@ -65,7 +65,7 @@ What each setting costs, and what to do when a name is missing: [docs/languages.
 
 ## Known limits
 
-- Tested on x86_64 with stock Ubuntu kernels 5.15 and 6.8, and on WSL2 6.18. Needs 5.15 or later with BTF and cgroup v2. On ARM the kernel has the probes it uses only since 6.0, and nothing is tested there yet.
+- Tested end to end on x86_64 with stock Ubuntu kernels 5.15 and 6.8. On ARM, CI checks the cost per function of real programs on Linux 7.0, but not the incident scenarios. Needs 5.15 or later with BTF and cgroup v2; on ARM, 6.0 or later.
 - Costs per function need names and frame pointers. Go and Java CPU work as they are; the others may need a build flag or one environment variable, listed in [docs/languages.md](docs/languages.md). Ruby and PHP code is not split into functions yet. The cost per workload is exact in every language.
 - CPU stands for the whole price of a node; memory is not priced separately, so memory-heavy workloads look too cheap.
 - NAT gateways, load balancers and the import of cloud invoices are not modelled.
