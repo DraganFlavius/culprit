@@ -113,6 +113,10 @@ pub struct WorkloadReport {
     pub baseline_usd_month: Option<f64>,
     pub verdict: Verdict,
     pub explanation: String,
+    /// It cost more, but what would tell why was not measured. Neither opens nor
+    /// closes a finding.
+    #[serde(default)]
+    pub undecided: bool,
     pub functions: Vec<FunctionCost>,
     pub traffic: Vec<TrafficCost>,
     pub risks: Vec<ProcessRisk>,
@@ -387,7 +391,7 @@ fn one(
     let (sent, received) = (rate(|t| t.tx_bytes), rate(|t| t.rx_bytes));
     let counted = win.quality.overhead.level < Level::EstimatedNetwork;
     let traffic_exact = counted && !w.unsettled;
-    let (mut verdict, mut explanation) = verdict(
+    let (mut verdict, mut explanation, undecided) = verdict(
         &Totals {
             cpu: cpu_usd,
             memory: memory_usd,
@@ -443,6 +447,7 @@ fn one(
         baseline_usd_month: base.map(|b| b.usd_month),
         verdict,
         explanation,
+        undecided,
         functions,
         traffic,
         risks,
@@ -643,47 +648,66 @@ pub fn grew(delta: f64, before: f64) -> bool {
     delta >= MIN_DELTA_USD_MONTH && delta >= before * REGRESSION
 }
 
-/// How many times as much a workload had to do as normally, if that shows: bytes
-/// both sent and received have grown, and it spends its time on the same
-/// functions in the same proportions. More bytes one way only, or another mix,
-/// is something that has changed in the program.
-fn more_to_do(now: &Totals, functions: &[FunctionCost], b: &WorkloadReport) -> Option<f64> {
-    if !(now.exact && b.traffic_exact) {
-        return None;
+/// How much a workload had to do, compared with normally.
+#[derive(Debug, PartialEq)]
+enum Work {
+    /// Not more, or nothing says so.
+    Usual,
+    /// So many times as much.
+    More(f64),
+    /// It normally answers requests, but they were not counted this time.
+    Unknown,
+}
+
+/// More work shows in two ways together: bytes both sent and received have grown,
+/// and the workload spends its time on the same functions in the same proportions.
+/// More bytes one way only, or another mix, is a change in the program.
+fn work(now: &Totals, functions: &[FunctionCost], b: &WorkloadReport) -> Work {
+    let least = b.sent_per_second.min(b.received_per_second);
+    if !b.traffic_exact || least < LEAST_TRAFFIC || !same_mix(now.cpu, functions, b) {
+        return Work::Usual;
     }
-    let times = |now: f64, before: f64| (before >= LEAST_TRAFFIC).then(|| now / before);
-    let times =
-        times(now.sent, b.sent_per_second)?.min(times(now.received, b.received_per_second)?);
-    let (all, all_before) = (now.cpu, b.cpu_usd_month);
-    if times <= 1.0 || all <= 0.0 || all_before <= 0.0 {
-        return None;
+    if !now.exact {
+        return Work::Unknown;
     }
-    // Half the sum of all differences between the shares: what has moved. The
-    // baseline keeps the largest functions, so the others count as one.
+    let times = (now.sent / b.sent_per_second).min(now.received / b.received_per_second);
+    if times > 1.0 {
+        Work::More(times)
+    } else {
+        Work::Usual
+    }
+}
+
+/// Half the sum of all differences between the shares is what has moved from one
+/// function to another. A little of it is chance, because functions are sampled.
+fn same_mix(cpu: f64, functions: &[FunctionCost], b: &WorkloadReport) -> bool {
+    if cpu <= 0.0 || b.cpu_usd_month <= 0.0 {
+        return false;
+    }
+    // The baseline keeps the largest functions, so all others count as one.
     let names: BTreeSet<&str> = b
         .functions
         .iter()
         .chain(functions.iter().take(KEPT_FUNCTIONS))
         .map(|f| f.name.as_str())
         .collect();
-    let (mut moved, mut noise, mut rest) = (0.0, 0.0, 0.0);
+    let (mut moved, mut chance, mut rest) = (0.0, 0.0, 0.0);
     for name in names {
         let of = |all: &[FunctionCost]| {
             let f = all.iter().find(|f| f.name == name);
             f.map_or((0.0, 0.0), |f| (f.usd_month, f.error))
         };
         let ((usd, error), (before, _)) = (of(functions), of(&b.functions));
-        let (share, share_before) = (usd / all, before / all_before);
+        let (share, share_before) = (usd / cpu, before / b.cpu_usd_month);
         moved += (share - share_before).abs();
         rest += share - share_before;
-        // What sampling alone moves: 0.8 standard deviations on average.
-        noise += 0.8 * share * error / 1.96;
+        // `error` is 1.96 standard deviations, and 0.8 is what to expect.
+        chance += 0.8 * share * error / 1.96;
     }
-    let moved = (moved + rest.abs()) / 2.0;
-    (moved <= SAME_MIX + noise / 2.0).then_some(times)
+    (moved + rest.abs()) / 2.0 <= SAME_MIX + chance / 2.0
 }
 
-/// Security first, then cost. Traffic is compared only while it is counted
+/// Also says whether the question had to stay open. Security first, then cost. Traffic is compared only while it is counted
 /// exactly: an estimate may inform, it may not accuse.
 fn verdict(
     now: &Totals,
@@ -691,7 +715,7 @@ fn verdict(
     traffic: &[TrafficCost],
     risks: &[ProcessRisk],
     base: Option<&WorkloadReport>,
-) -> (Verdict, String) {
+) -> (Verdict, String, bool) {
     if let Some(r) = risks.iter().find(|r| r.score >= SUSPICIOUS) {
         return (
             Verdict::SuspiciousProcess,
@@ -699,6 +723,7 @@ fn verdict(
                 "{} (pid {}) costs ${:.2}/month and scores {}/100",
                 r.exe, r.pid, r.usd_month, r.score
             ),
+            false,
         );
     }
     let quiet = risks.first().map_or("nothing suspicious".to_string(), |r| {
@@ -709,7 +734,7 @@ fn verdict(
         )
     });
     let Some(b) = base else {
-        return (Verdict::Normal, format!("no baseline yet; {quiet}"));
+        return (Verdict::Normal, format!("no baseline yet; {quiet}"), false);
     };
     let exact = now.exact && b.traffic_exact;
     let (total, before, what) = if exact {
@@ -725,12 +750,25 @@ fn verdict(
         (now.cpu, b.cpu_usd_month, what)
     };
     // What more work explains is expected. Only what goes beyond it is judged.
-    let times = more_to_do(now, functions, b).unwrap_or(1.0);
+    let work = work(now, functions, b);
+    let times = match work {
+        Work::More(times) => times,
+        _ => 1.0,
+    };
     let beyond = |now: f64, before: f64| now - before * times;
     let too_much = |now: f64, before: f64| grew(beyond(now, before), before * times);
     // CPU also on its own, or traffic that costs much more hides a slow function;
     // and memory, or a leak in a busy program goes unseen.
     let cpu_alone = too_much(now.cpu, b.cpu_usd_month);
+    if work == Work::Unknown && (cpu_alone || too_much(now.memory, b.memory_usd_month)) {
+        let text = format!(
+            "${:.2}/month more with the same mix of functions; whether it had more to do \
+             is not known because {}; {quiet}",
+            now.cpu + now.memory - b.cpu_usd_month - b.memory_usd_month,
+            now.why_not
+        );
+        return (Verdict::Normal, text, true);
+    }
     if !too_much(total, before) && !cpu_alone {
         if too_much(now.memory, b.memory_usd_month) {
             let text = format!(
@@ -739,7 +777,7 @@ fn verdict(
                 b.memory_gib,
                 now.memory - b.memory_usd_month
             );
-            return (Verdict::MemoryGrowth, text);
+            return (Verdict::MemoryGrowth, text, false);
         }
         if grew(total - before, before) {
             let text = format!(
@@ -747,9 +785,9 @@ fn verdict(
                  not a change in the program (${:.2}/month more); {quiet}",
                 total - before
             );
-            return (Verdict::Normal, text);
+            return (Verdict::Normal, text, false);
         }
-        return (Verdict::Normal, format!("{what}; {quiet}"));
+        return (Verdict::Normal, format!("{what}; {quiet}"), false);
     }
     let on_top = if times > 1.0 {
         format!(", on top of {times:.1} times the traffic")
@@ -770,7 +808,7 @@ fn verdict(
             let of = part(more(f), delta.max(cpu));
             format!("{}{at} explains {of}{on_top}; {quiet}", f.name)
         });
-        return (Verdict::CodeRegression, text);
+        return (Verdict::CodeRegression, text, false);
     }
     let old = |c: &str| {
         b.traffic
@@ -789,7 +827,7 @@ fn verdict(
         let of = part(more(t), delta);
         format!("{} traffic{by} explains {of}{on_top}; {quiet}", t.class)
     });
-    (Verdict::CostlyTraffic, text)
+    (Verdict::CostlyTraffic, text, false)
 }
 
 #[cfg(test)]
@@ -1046,7 +1084,19 @@ mod tests {
         is(Verdict::CostlyTraffic, other, "another function took over");
         let mut guess = service(60.0, mix, 27 << 20, 3 << 20);
         guess.unsettled = true;
-        is(code, guess, "traffic not known exactly");
+        let r = run(guess, Some(&normal));
+        let w = &r.workloads[0];
+        assert!(
+            w.undecided && w.verdict == Verdict::Normal,
+            "{}",
+            w.explanation
+        );
+        assert!(w
+            .explanation
+            .contains("whether it had more to do is not known"));
+        let mut other = service(60.0, [900, 500, 1600], 27 << 20, 3 << 20);
+        other.unsettled = true;
+        is(code, other, "another mix needs no traffic to be seen");
     }
 
     #[test]
