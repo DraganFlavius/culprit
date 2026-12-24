@@ -28,12 +28,14 @@ sudo target/release/culprit report --prices prices.toml --seconds 60 --baseline 
 
 `report` looks once and writes `report.json` and `report.html`. `daemon` repeats every window, learns each workload's normal, prints changes as JSON lines and can export to your own ClickHouse or OpenTelemetry collector, and through it to Prometheus, Kafka, S3 and others ([docs/export.md](docs/export.md)).
 
-On Kubernetes, with the image built from the `Dockerfile` and pushed to your registry:
+On Kubernetes, for x86 and ARM nodes:
 
 ```sh
-helm install culprit deploy/helm/culprit -n culprit --create-namespace \
-  --set image.repository=registry.example.com/culprit --set-file config=prices.toml
+helm install culprit oci://ghcr.io/draganflavius/charts/culprit --version 0.2.0 \
+  -n culprit --create-namespace --set-file config=prices.toml
 ```
+
+The chart names the image by its digest, and both are signed: [SECURITY.md](SECURITY.md) shows how to verify them. To build your own, use the `Dockerfile` and set `image.repository`.
 
 It needs neither privileged mode nor `CAP_SYS_ADMIN`, and refuses to start without your prices. [SECURITY.md](SECURITY.md) lists what it can access and what it records, [docs/operations.md](docs/operations.md) how to roll it out, watch and remove it.
 

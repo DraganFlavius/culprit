@@ -7,6 +7,8 @@
 //!   Guaranteed QoS often omits the middle QoS directory.
 //! - **systemd:** `.../kubepods.slice/kubepods-<qos>.slice/kubepods-<qos>-pod<UID>.slice/...`
 //!   Pod UID hyphens are replaced with underscores in the path.
+//!   The last part names the runtime as well: `cri-containerd-<container_id>.scope`.
+//! - A kubelet with a cgroup root of its own (kind) puts its name in front of both.
 //!
 //! Pure string parsing — unit-testable on any OS.
 
@@ -24,6 +26,8 @@ pub enum CgroupPathStyle {
 pub struct ParsedCgroupPath {
     /// Pod UID in canonical dashed form (`xxxxxxxx-xxxx-...`).
     pub pod_uid: String,
+    /// As the Kubernetes API says it, without the name of the runtime. `None` for
+    /// the pod itself and for a runtime's helper beside the container.
     pub container_id: Option<String>,
     pub qos: Option<String>,
     pub style: CgroupPathStyle,
@@ -79,8 +83,8 @@ fn parse_cgroupfs(path: &str) -> Option<ParsedCgroupPath> {
     Some(ParsedCgroupPath {
         pod_uid: normalize_pod_uid(uid_raw),
         container_id: container_id
-            .filter(|c| !c.is_empty() && !c.starts_with("pod"))
-            .map(|s| s.to_string()),
+            .filter(|c| !c.starts_with("pod"))
+            .and_then(container_id_of),
         qos,
         style: CgroupPathStyle::Cgroupfs,
     })
@@ -88,7 +92,7 @@ fn parse_cgroupfs(path: &str) -> Option<ParsedCgroupPath> {
 
 fn parse_systemd(path: &str) -> Option<ParsedCgroupPath> {
     let comps = path_components(path);
-    let _ = comps.iter().position(|c| *c == "kubepods.slice")?;
+    comps.iter().find(|c| c.ends_with("kubepods.slice"))?;
 
     // Look for a component matching kubepods-<qos>-pod<UID>.slice or
     // kubepods-pod<UID>.slice (guaranteed).
@@ -104,10 +108,9 @@ fn parse_systemd(path: &str) -> Option<ParsedCgroupPath> {
             continue;
         }
         if pod_uid.is_some() {
-            // cri-containerd-*.scope / docker-*.scope / cri-o-*.scope
-            if comp.ends_with(".scope") {
-                container_id = Some((*comp).to_string());
-            }
+            // What comes below belongs to the container: it may run systemd itself.
+            container_id = comp.strip_suffix(".scope").and_then(container_id_of);
+            break;
         }
     }
 
@@ -120,10 +123,17 @@ fn parse_systemd(path: &str) -> Option<ParsedCgroupPath> {
     })
 }
 
+/// "cri-containerd-<id>", "docker-<id>", "crio-<id>" or just "<id>". An id has no
+/// hyphen. conmon is CRI-O's helper, one beside each container.
+fn container_id_of(name: &str) -> Option<String> {
+    let (runtime, id) = name.rsplit_once('-').unwrap_or(("", name));
+    (!id.is_empty() && !runtime.ends_with("conmon")).then(|| id.to_string())
+}
+
 fn extract_systemd_qos(comp: &str) -> Option<String> {
     // kubepods-burstable-pod….slice or kubepods-besteffort-pod….slice
     let base = comp.strip_suffix(".slice")?;
-    let rest = base.strip_prefix("kubepods-")?;
+    let (_, rest) = base.split_once("kubepods-")?;
     if rest.starts_with("pod") {
         return None; // guaranteed: kubepods-podUID.slice
     }
@@ -184,11 +194,33 @@ mod tests {
         assert_eq!(p.pod_uid, "c52a7741-f290-4dde-b6e4-34e623dbc69e");
         assert_eq!(p.qos.as_deref(), Some("burstable"));
         assert_eq!(p.style, CgroupPathStyle::Systemd);
-        assert!(p
-            .container_id
-            .as_deref()
-            .unwrap()
-            .contains("cri-containerd"));
+        assert_eq!(p.container_id.as_deref(), Some("abc123"));
+    }
+
+    #[test]
+    fn container_ids_are_those_of_the_api() {
+        const SLICE: &str = "/sys/fs/cgroup/kubepods.slice/kubepods-besteffort.slice/kubepods-besteffort-pod1_2.slice";
+        const PLAIN: &str = "/sys/fs/cgroup/kubepods/besteffort/pod1-2";
+        const KIND: &str = "/sys/fs/cgroup/system.slice/docker-77.scope/kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-burstable.slice/kubelet-kubepods-burstable-pod1_2.slice";
+        for (root, name, id) in [
+            (SLICE, "/cri-containerd-9f.scope", Some("9f")),
+            (SLICE, "/docker-9f.scope", Some("9f")),
+            (SLICE, "/crio-9f.scope", Some("9f")),
+            (SLICE, "/crio-conmon-9f.scope", None),
+            (SLICE, "", None),
+            // A container with a systemd, or a crun, of its own inside.
+            (SLICE, "/cri-containerd-9f.scope/init.scope", Some("9f")),
+            (SLICE, "/crio-9f.scope/container", Some("9f")),
+            (PLAIN, "/9f", Some("9f")),
+            (PLAIN, "/crio-9f", Some("9f")),
+            (PLAIN, "/crio-conmon-9f", None),
+            (PLAIN, "", None),
+            (KIND, "/cri-containerd-9f.scope", Some("9f")),
+        ] {
+            let p = parse_cgroup_path(&format!("{root}{name}")).unwrap();
+            assert_eq!(p.pod_uid, "1-2", "{root}{name}");
+            assert_eq!(p.container_id.as_deref(), id, "{root}{name}");
+        }
     }
 
     #[test]
