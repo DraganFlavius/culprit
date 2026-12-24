@@ -42,31 +42,42 @@ constants! {
     SIG_EXEC = 1;
     SIG_SENSITIVE_OPEN = 2;
     SIG_BPF_LOAD = 3;
-    /// Counters in DROPS. NET counts bytes; the others count records.
-    DROP_STACK = 0;
-    DROP_CPU = 1;
-    DROP_NET = 2;
-    DROP_CONN = 3;
-    DROP_SIGNAL = 4;
-    DROP_DETAIL = 5;
-    DROP_KINDS = 6;
+    SAMPLE_CPU = 1;
+    SAMPLE_NET = 2;
+    /// Return addresses and stack bytes in one sample. The function that owns a
+    /// cost is near the top, but libraries keep large buffers there: Rust's sort
+    /// alone uses 4 KiB.
+    SAMPLE_CALLS = 48;
+    SAMPLE_STACK = 8192;
+    /// The copy starts this far below the stack pointer: a function may use that
+    /// much without moving it, and assembly does.
+    SAMPLE_BELOW = 128;
+    /// Counters in DROPS. NET and DETAIL count bytes; the others count records.
+    DROP_CPU = 0;
+    DROP_NET = 1;
+    DROP_CONN = 2;
+    DROP_SIGNAL = 3;
+    DROP_DETAIL = 4;
+    DROP_KINDS = 5;
     /// Same map, after the losses: nanoseconds spent inside our own probes.
-    SPENT_NS = 6;
-    COUNTERS = 7;
+    SPENT_NS = 5;
+    COUNTERS = 6;
 }
 
 abi! {
     /// Written by the daemon, read by every probe.
     struct Ctrl { epoch: u32, stack_every: u32, cpu_one_in: u32, net_one_in: u32 }
-    struct CpuKey { cgroup: u64, tgid: u32, ustack: s32, kstack: s32, epoch: u32 }
+    /// What one thread was doing, for CPU time or for traffic: its registers and
+    /// the top of its stack. `weight` is samples or bytes. A kernel thread has no
+    /// stack of its own and sends nothing after `stack_len`.
+    struct Sample {
+        cgroup: u64, weight: u64, ip: u64, sp: u64, fp: u64, lr: u64, peer: u8[16],
+        thread: u8[16], tgid: u32, kind: u32, class_id: u16, peer_port: u16, calls_len: u16, stack_len: u16,
+        calls: u64[48], stack: u8[8192],
+    }
     /// Bounded by design: processes x traffic classes, never ports or addresses.
     struct NetKey { cgroup: u64, tgid: u32, class_id: u16, epoch: u16 }
     struct NetVal { tx: u64, rx: u64, calls: u64 }
-    /// Sampled detail: which function talks to which peer.
-    struct FlowKey {
-        cgroup: u64, caller: u64, peer: u8[16], tgid: u32, ustack: s32,
-        class_id: u16, epoch: u16, peer_port: u16, pad: u16,
-    }
     struct ConnKey { cgroup: u64, peer: u8[16], tgid: u32, epoch: u32, peer_port: u16, class_id: u16, pad: u32 }
     /// Connection as the application sees it (virtual service address).
     struct NatKey { saddr: u8[16], daddr: u8[16], sport: u16, dport: u16, proto: u32 }

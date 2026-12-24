@@ -149,7 +149,7 @@ impl Engine {
         let mut tick = started + TICK;
         while Instant::now() < deadline && !STOP.load(Ordering::Relaxed) {
             thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
-            self.collector.on_signals(&mut self.probes);
+            self.collector.poll(&mut self.probes);
             if Instant::now() >= tick {
                 // Drain first: every epoch then has one detail level throughout.
                 self.collector.flush(&mut self.probes, &self.cfg)?;

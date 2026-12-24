@@ -2,7 +2,6 @@
 """Compares what each program is known to do with what the agent reported."""
 import json
 import pathlib
-import platform
 import re
 import sys
 
@@ -25,14 +24,13 @@ WANT = {
              r"sendInvoices \(src/shop\.js\)|round \(src/shop\.js\)", r"src/shop\.js:\d+"),
     "python": (r"verify_token \(src/shop\.py\)", r"Cart\.price_items \(src/shop\.py\)",
                r"send_invoices \(src/shop\.py\)", r"src/shop\.py"),
+    "cpp": (r"shop::verify_token\(.*", r"shop::Cart::price_items\(.*", r"shop::send_invoices\(.*", None),
+    "rust": (r"shop::verify_token", r"<shop::Cart>::price_items|shop::Cart::price_items", r"shop::send_invoices", None),
     "dotnet": (r"Demo\.Shop\.VerifyToken", r"Demo\.Cart\.PriceItems", r"Demo\.Shop\.SendInvoices", None),
 }
 # Without any setting a JVM does not say which inlined method a tight loop is
-# from, and the compiled method around it counts; nor can its traffic be split.
-BARE = (r"Shop\.(verifyToken|spend)", WANT["java"][1], None, WANT["java"][3])
-# The C library on these uses the frame pointer for something else, so the stack
-# ends there. docs/languages.md says so.
-STACK_ENDS_IN_LIBC = {("java-8", "aarch64"), ("java-21-musl", "x86_64"), ("dotnet-8", "x86_64")}
+# from, and the compiled method around it counts.
+BARE = (r"Shop\.(verifyToken|spend)", *WANT["java"][1:])
 failed = 0
 
 
@@ -63,12 +61,8 @@ for name in containers:
     good &= check(f"{name}: three to one", 0.71 <= a / ((a + b) or 1) <= 0.79, f"{a:.1%} and {b:.1%}")
     if place:
         good &= check(f"{name}: file and line", all(re.fullmatch(place, x or "") for x in places + more), places + more)
-    if send:
-        c, _ = share(send, "net_usd_month", net)
-        if (name, platform.machine()) in STACK_ENDS_IN_LIBC:
-            print("info", f"{name}: the network bill, not expected to be split here: {c:.1%}")
-        else:
-            good &= check(f"{name}: the network bill", c >= 0.95, f"{c:.1%}")
+    c, _ = share(send, "net_usd_month", net)
+    good &= check(f"{name}: the network bill", c >= 0.95, f"{c:.1%}")
     if not good:
         for f in w["functions"][:8]:
             print(f"       cpu {f['usd_month'] / cpu:6.1%}  net {f['net_usd_month'] / net:6.1%}  {f['name']}  {f['location'] or ''}")

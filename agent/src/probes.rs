@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Loads the eBPF object, attaches probes and drains its maps without a race.
 
-use std::{collections::HashMap as Map, net::IpAddr, path::Path, time::Duration};
+use std::{net::IpAddr, path::Path, time::Duration};
 
 use anyhow::{Context, Result};
 use aya::{
     maps::{
         lpm_trie::Key as LpmKey, Array, HashMap, LpmTrie, MapData, PerCpuArray, PerCpuHashMap,
-        RingBuf, StackTraceMap,
+        RingBuf,
     },
     programs::{
         fentry::FEntryLinkId,
@@ -32,6 +32,14 @@ static OBJECT: &[u8] = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/cu
 /// run for microseconds; a straggler is not lost either, it shows up next drain.
 const GRACE: Duration = Duration::from_millis(50);
 
+/// Bytes for the samples of `cores`, between two visits of the agent: ten of CPU
+/// and at most twenty of traffic each, with room to spare. A power of two, as the
+/// kernel wants it.
+fn sample_buffer(cores: usize) -> u32 {
+    const EACH: usize = 40 * size_of::<abi::Sample>();
+    (cores.min(256) * EACH).next_power_of_two().max(1 << 20) as u32
+}
+
 macro_rules! pod {
     ($($name:ident => $abi:ident),* $(,)?) => { $(
         #[repr(transparent)]
@@ -42,8 +50,7 @@ macro_rules! pod {
     )* };
 }
 pod! {
-    Ctrl => Ctrl, CpuKey => CpuKey, NetKey => NetKey, NetVal => NetVal,
-    FlowKey => FlowKey, ConnKey => ConnKey, NatKey => NatKey, NatVal => NatVal,
+    Ctrl => Ctrl, NetKey => NetKey, NetVal => NetVal, ConnKey => ConnKey, NatKey => NatKey, NatVal => NatVal,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -64,15 +71,11 @@ pub struct Signal {
 /// Everything the kernel counted during one epoch. Owned, consistent, final.
 #[derive(Default)]
 pub struct Drained {
-    pub cpu: Vec<(abi::CpuKey, u64)>,
     pub net: Vec<(abi::NetKey, abi::NetVal)>,
-    pub flows: Vec<(abi::FlowKey, u64)>,
     pub conns: Vec<(abi::ConnKey, u64)>,
-    pub stacks: Map<i32, Vec<u64>>,
 }
 
 pub const DROP_NAMES: [&str; abi::DROP_KINDS as usize] = [
-    "stack_records",
     "cpu_samples",
     "network_bytes",
     "connection_records",
@@ -90,19 +93,15 @@ pub struct Knobs {
 
 pub struct Probes {
     ctrl: Array<MapData, Ctrl>,
-    cpu: HashMap<MapData, CpuKey, u64>,
     net: PerCpuHashMap<MapData, NetKey, NetVal>,
-    flows: HashMap<MapData, FlowKey, u64>,
     conns: HashMap<MapData, ConnKey, u64>,
-    stacks: StackTraceMap<MapData>,
+    samples: RingBuf<MapData>,
     signals: RingBuf<MapData>,
     drops: PerCpuArray<MapData, u64>,
     zones: LpmTrie<MapData, [u8; 16], u32>,
     nat: HashMap<MapData, NatKey, NatVal>,
     epoch: u32,
     knobs: Knobs,
-    /// Stack ids and the epoch that last used them.
-    stack_age: Map<i32, u32>,
     net_links: Vec<NetLink>,
     nat_attached: bool,
     pub nat_status: String,
@@ -125,6 +124,10 @@ impl Probes {
             .btf(&btf)
             .override_global("AGENT_TGID", &me, true)
             .override_global("UNKNOWN_ZONE", &u32::from(unknown_zone), true)
+            .map_max_entries(
+                "SAMPLES",
+                sample_buffer(online_cpus().map_or(1, |c| c.len())),
+            )
             .load(OBJECT)
             .context("load eBPF object")?;
 
@@ -141,18 +144,15 @@ impl Probes {
         let mut take = |n: &'static str| bpf.take_map(n).context(n);
         let mut p = Self {
             ctrl: Array::try_from(take("CTRL")?)?,
-            cpu: HashMap::try_from(take("CPU_SAMPLES")?)?,
             net: PerCpuHashMap::try_from(take("NET_BYTES")?)?,
-            flows: HashMap::try_from(take("FLOWS")?)?,
             conns: HashMap::try_from(take("CONNS")?)?,
-            stacks: StackTraceMap::try_from(take("STACKS")?)?,
+            samples: RingBuf::try_from(take("SAMPLES")?)?,
             signals: RingBuf::try_from(take("SIGNALS")?)?,
             drops: PerCpuArray::try_from(take("DROPS")?)?,
             zones: LpmTrie::try_from(take("ZONES")?)?,
             nat: HashMap::try_from(take("NAT")?)?,
             epoch: 1,
             knobs,
-            stack_age: Map::new(),
             net_links: Vec::new(),
             nat_attached: false,
             nat_status: String::new(),
@@ -372,9 +372,6 @@ impl Probes {
         let mut d = Drained::default();
         // "Not the current epoch" rather than "the previous one": a straggler that
         // was written after its key was read last time is picked up here.
-        for (k, n) in self.cpu.iter().flatten().filter(|(k, _)| k.0.epoch != now) {
-            d.cpu.push((k.0, n));
-        }
         for (k, v) in self
             .net
             .iter()
@@ -394,14 +391,6 @@ impl Probes {
             d.net.push((k.0, sum));
         }
         for (k, n) in self
-            .flows
-            .iter()
-            .flatten()
-            .filter(|(k, _)| k.0.epoch != now as u16)
-        {
-            d.flows.push((k.0, n));
-        }
-        for (k, n) in self
             .conns
             .iter()
             .flatten()
@@ -409,49 +398,32 @@ impl Probes {
         {
             d.conns.push((k.0, n));
         }
-        for (k, _) in &d.cpu {
-            self.cpu.remove(&CpuKey(*k))?;
-        }
         for (k, _) in &d.net {
             self.net.remove(&NetKey(*k))?;
-        }
-        for (k, _) in &d.flows {
-            self.flows.remove(&FlowKey(*k))?;
         }
         for (k, _) in &d.conns {
             self.conns.remove(&ConnKey(*k))?;
         }
-
-        let ids = d
-            .cpu
-            .iter()
-            .map(|(k, _)| k.ustack)
-            .chain(d.flows.iter().map(|(k, _)| k.ustack));
-        for id in ids.filter(|id| *id >= 0) {
-            self.stack_age.insert(id, now);
-            if let std::collections::hash_map::Entry::Vacant(e) = d.stacks.entry(id) {
-                if let Ok(t) = self.stacks.get(&(id as u32), 0) {
-                    e.insert(t.frames().iter().map(|f| f.ip).collect());
-                }
-            }
-        }
-        for (k, _) in &d.cpu {
-            if k.kstack >= 0 {
-                self.stack_age.insert(k.kstack, now);
-            }
-        }
-        // Free stacks nobody has used for two whole epochs.
-        let stale: Vec<i32> = self
-            .stack_age
-            .iter()
-            .filter(|(_, last)| now.wrapping_sub(**last) >= 2)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in stale {
-            self.stack_age.remove(&id);
-            let _ = self.stacks.remove(&(id as u32));
-        }
         Ok(d)
+    }
+
+    /// Hands over every sample taken since the last call.
+    pub fn poll_samples(&mut self, mut each: impl FnMut(&abi::Sample)) {
+        // Every byte pattern is a valid Sample, and what a short record does not
+        // hold is covered by its lengths.
+        // SAFETY: Sample is repr(C) and integer-only, for which zero is valid.
+        let mut s: abi::Sample = unsafe { std::mem::zeroed() };
+        while let Some(item) = self.samples.next() {
+            let n = item.len().min(size_of::<abi::Sample>());
+            if n < std::mem::offset_of!(abi::Sample, calls) {
+                continue;
+            }
+            // SAFETY: `n` is within both, which cannot overlap.
+            unsafe {
+                std::ptr::copy_nonoverlapping(item.as_ptr(), (&raw mut s).cast::<u8>(), n);
+            }
+            each(&s);
+        }
     }
 
     pub fn poll_signals(&mut self) -> Vec<Signal> {

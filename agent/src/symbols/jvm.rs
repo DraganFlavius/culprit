@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result};
 
-use super::process::Memory;
+use super::{process::Memory, walk::Interpreted};
 
 /// Offsets of the fields we follow, as this JVM published them.
 #[derive(Debug)]
@@ -21,6 +21,7 @@ pub struct Jvm {
     block: u64,
     used: u64,
     blob_name: u64,
+    frame: FrameFields,
     method: u64,
     debug: Option<Debug>,
     const_method: u64,
@@ -44,6 +45,33 @@ enum Heaps {
     Many { at: u64, len: u64, data: u64 },
     /// Java 8: address of a pointer to the only heap.
     One { at: u64 },
+}
+
+/// How a piece of code uses the stack.
+#[derive(Debug)]
+struct FrameFields {
+    size: u64,
+    /// Length of the code that builds the frame, 32 or, since Java 23, 16 bits.
+    complete: u64,
+    narrow: bool,
+    code: CodeStart,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CodeStart {
+    Offset(u64),
+    Pointer(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JavaFrame {
+    /// Size in bytes, return address included.
+    Sized(u64),
+    /// Still being built at this instruction.
+    Unfinished,
+    Interpreter,
+    /// A stub that keeps a frame pointer.
+    Pointed,
 }
 
 /// Where a compiled method keeps what it knows about its instructions.
@@ -283,6 +311,15 @@ impl Jvm {
             block: size("HeapBlock")?,
             used: at("HeapBlock", "_header").unwrap_or(0) + at("HeapBlock::Header", "_used")?,
             blob_name: at("CodeBlob", "_name")?,
+            frame: FrameFields {
+                size: at("CodeBlob", "_frame_size")?,
+                complete: at("CodeBlob", "_frame_complete_offset")?,
+                narrow: at("nmethod", "_immutable_data").is_ok(),
+                code: match at("CodeBlob", "_code_begin") {
+                    Ok(o) => CodeStart::Pointer(o),
+                    Err(_) => CodeStart::Offset(at("CodeBlob", "_code_offset")?),
+                },
+            },
             method: any(&[("nmethod", "_method"), ("CompiledMethod", "_method")])?.0,
             // Names without lines and inlining are better than none.
             debug: debug().ok(),
@@ -324,6 +361,48 @@ impl Jvm {
                 vec![self.describe(m, method, None)?]
             }
         }))
+    }
+
+    /// How to get from this instruction to the caller.
+    pub fn frame(&self, m: &mut Memory, address: u64) -> Option<JavaFrame> {
+        let blob = self.blob(m, address)?;
+        let kind = m.u64(blob + self.blob_name)?;
+        if m.text(kind)? == "Interpreter" {
+            return Some(JavaFrame::Interpreter);
+        }
+        let words = m.u32(blob + self.frame.size)?;
+        if !(1..1 << 20).contains(&words) {
+            return Some(JavaFrame::Pointed);
+        }
+        let code = match self.frame.code {
+            CodeStart::Offset(o) => blob + u64::from(m.u32(blob + o)?),
+            CodeStart::Pointer(o) => m.u64(blob + o)?,
+        };
+        let complete = if self.frame.narrow {
+            i64::from(m.u16(blob + self.frame.complete)? as i16)
+        } else {
+            i64::from(m.u32(blob + self.frame.complete)? as i32)
+        };
+        let into = address.checked_sub(code)?;
+        Some(if (into as i64) < complete {
+            JavaFrame::Unfinished
+        } else {
+            JavaFrame::Sized(u64::from(words) * 8)
+        })
+    }
+
+    /// The method an interpreter frame points at. The pointer comes from a stack,
+    /// so it can be anything.
+    pub fn interpreted(&self, m: &mut Memory, i: &Interpreted) -> Option<JavaMethod> {
+        let details = m.u64(i.method.checked_add(self.const_method)?)?;
+        let start = details.checked_add(self.code)?;
+        let size = u64::from(m.u16(details + self.code_size)?);
+        let into = i.code.iter().find_map(|c| {
+            let into = c.checked_sub(start)?;
+            (into < size).then_some(into as u32)
+        });
+        let excess = self.debug.as_ref().map_or(0, |d| d.excess);
+        self.describe(m, i.method, into.map(|b| (b, excess)))
     }
 
     /// The method an instruction came from and its callers, up to the one that
@@ -518,8 +597,10 @@ impl Jvm {
     fn symbol(&self, m: &mut Memory, at: u64) -> Option<String> {
         let n = usize::from(m.u16(at + self.symbol_length)?);
         let mut b = vec![0; n.min(256)];
-        m.read(at + self.symbol_body, &mut b)?;
-        Some(String::from_utf8_lossy(&b).into_owned())
+        m.read(at.checked_add(self.symbol_body)?, &mut b)?;
+        let text = String::from_utf8_lossy(&b).into_owned();
+        // Anything else means that we followed a pointer to nowhere.
+        (!text.is_empty() && !text.contains(char::is_control)).then_some(text)
     }
 }
 

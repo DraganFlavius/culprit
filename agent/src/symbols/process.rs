@@ -8,6 +8,7 @@ use std::{
     ffi::CString,
     fs::{self, File},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    rc::Rc,
 };
 
 /// Small pieces: the structures we follow are, and they lie far apart. A piece
@@ -26,7 +27,7 @@ pub struct Region {
     pub end: u64,
     pub offset: u64,
     /// Empty for memory with no file behind it, such as compiled-at-run-time code.
-    pub path: String,
+    pub path: Rc<str>,
 }
 
 impl Region {
@@ -91,7 +92,7 @@ impl Mappings {
                     path: if path == VDSO || path.starts_with('/') && !path.starts_with("//") {
                         path.into()
                     } else {
-                        String::new()
+                        "".into()
                     },
                 });
             }
@@ -252,7 +253,7 @@ mod tests {
              7f2000000000-7f2000010000 rw-p 00000000 00:00 0              [heap]\n",
         );
         assert_eq!(m.jvm, Some(0x7f00_0000_0000));
-        assert_eq!(m.find(0x40_0010).unwrap().path, "/srv/my app (deleted)");
+        assert_eq!(&*m.find(0x40_0010).unwrap().path, "/srv/my app (deleted)");
         assert!(m.find(0x7f10_0000_0000).unwrap().is_generated());
         assert!(m.find(0x7f11_0000_0000).unwrap().is_generated());
         assert!(!m.find(0x40_0010).unwrap().is_generated());
