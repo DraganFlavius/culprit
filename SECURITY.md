@@ -14,7 +14,15 @@ cosign verify ghcr.io/draganflavius/culprit:VERSION \
   --certificate-identity https://github.com/DraganFlavius/culprit/.github/workflows/release.yml@refs/tags/vVERSION
 ```
 
-`SHA256SUMS`, attached to each release, covers the binary and the chart. The image carries an SBOM and build provenance.
+`SHA256SUMS`, attached to each release, covers the binaries and the chart. It is signed the same way:
+
+```sh
+cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity https://github.com/DraganFlavius/culprit/.github/workflows/release.yml@refs/tags/vVERSION
+```
+
+The image exists for x86 and ARM, and carries an SBOM and build provenance.
 
 ## What the agent can do on a node
 

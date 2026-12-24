@@ -1,9 +1,13 @@
-# A tag vX.Y.Z builds, signs and publishes the image and the chart, and drafts a
-# release for a person to publish.
+# A tag vX.Y.Z builds, signs and publishes the image and the chart for x86 and
+# ARM, and drafts a release for a person to publish. Without a tag this is a
+# rehearsal: the same steps, but nothing leaves the workflow.
 name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+  pull_request:
+    paths: [.github/workflows/release.yml, Dockerfile, .dockerignore]
 
 permissions:
   contents: read
@@ -11,64 +15,125 @@ permissions:
 env:
   IMAGE: ghcr.io/draganflavius/culprit
   CHARTS: ghcr.io/draganflavius/charts
+  PUBLISH: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
 
 jobs:
-  release:
+  version:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 5
     permissions:
+      contents: read
       actions: read # was this commit tested?
-      contents: write # draft the release
-      packages: write # push the image and the chart
-      id-token: write # sign with this workflow's identity
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - name: Only tested commits with matching versions
+      - name: Matching versions, and only tested commits
+        id: version
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          version=${GITHUB_REF_NAME#v}
-          grep -qx "version = \"$version\"" Cargo.toml
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
           grep -qx "version: $version" deploy/helm/culprit/Chart.yaml
           grep -qx "appVersion: \"$version\"" deploy/helm/culprit/Chart.yaml
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          [ "$PUBLISH" = true ] || exit 0
+          [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "the tag says $GITHUB_REF_NAME, the code $version"; exit 1; }
           passed=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --status success --json databaseId --jq length)
           [ "$passed" -gt 0 ] || { echo "CI has not passed on $GITHUB_SHA"; exit 1; }
-          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+  image:
+    needs: version
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, os: ubuntu-24.04 }
+          - { arch: arm64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write # push the image
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: env.PUBLISH == 'true'
         with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ github.token }}" }
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # Without a tag of its own; the last job puts both under one.
       - id: image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          push: true
-          tags: ${{ env.IMAGE }}:${{ env.VERSION }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=${{ env.PUBLISH }}
           provenance: mode=max
           sbom: true
-      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-      - name: Chart that points at exactly this image
+      - name: The same binary, for machines without containers
         env:
           DIGEST: ${{ steps.image.outputs.digest }}
-          TOKEN: ${{ github.token }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          docker buildx build --quiet --target binary --output "out/$ARCH" .
+          "out/$ARCH/culprit" --version
+          newest=$(objdump -T "out/$ARCH/culprit" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)
+          [ "$(printf '%s\nGLIBC_2.34\n' "$newest" | sort -V | tail -1)" = GLIBC_2.34 ] || { echo "needs $newest; too new for RHEL 9"; exit 1; }
+          echo "$DIGEST" | tee "out/$ARCH/digest"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: "${{ matrix.arch }}", path: out, retention-days: 1 }
+
+  publish:
+    needs: [version, image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read # fetch what the jobs above built
+      contents: write # draft the release
+      packages: write # push the image and the chart
+      id-token: write # sign with this workflow's identity
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: gh run download "$GITHUB_RUN_ID" --name amd64 --dir out && gh run download "$GITHUB_RUN_ID" --name arm64 --dir out
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: env.PUBLISH == 'true'
+        with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ github.token }}" }
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: One image for both architectures
+        run: |
+          digest=sha256:$(printf rehearsal | sha256sum | cut -d' ' -f1)
+          if [ "$PUBLISH" = true ]; then
+            docker buildx imagetools create --tag "$IMAGE:$VERSION" "$IMAGE@$(cat out/amd64/digest)" "$IMAGE@$(cat out/arm64/digest)"
+            digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{.Manifest.Digest}}')
+            cosign sign --yes "$IMAGE@$digest"
+          fi
+          echo "DIGEST=$digest" >> "$GITHUB_ENV"
+      - name: Chart that points at exactly this image
         run: |
           sed -i "s|^  repository: culprit$|  repository: $IMAGE|; s|^  digest: \"\"|  digest: \"$DIGEST\"|" deploy/helm/culprit/values.yaml
           helm template t deploy/helm/culprit --set-file config=config/prices.example.toml | grep -F "image: \"$IMAGE@$DIGEST\""
           helm package deploy/helm/culprit --destination dist
-          echo "$TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          [ "$PUBLISH" = true ] || exit 0
+          echo "$GH_TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           helm push "dist/culprit-$VERSION.tgz" "oci://$CHARTS" 2>&1 | tee push.log
-          chart=$(sed -n 's/^Digest: //p' push.log)
-          cosign sign --yes "$IMAGE@$DIGEST" "$CHARTS/culprit@$chart"
-      - name: Binary and checksums
-        env:
-          DIGEST: ${{ steps.image.outputs.digest }}
+          cosign sign --yes "$CHARTS/culprit@$(sed -n 's/^Digest: //p' push.log)"
+      - name: Binaries and signed checksums
         run: |
-          docker cp "$(docker create "$IMAGE@$DIGEST")":/culprit .
-          newest=$(objdump -T culprit | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)
-          [ "$(printf '%s\nGLIBC_2.34\n' "$newest" | sort -V | tail -1)" = GLIBC_2.34 ] || { echo "needs $newest; too new for RHEL 9"; exit 1; }
-          tar -czf "dist/culprit-$VERSION-linux-amd64.tar.gz" culprit LICENSE NOTICE LICENSES README.md config/prices.example.toml
-          cd dist && sha256sum ./*.tgz ./*.tar.gz | tee SHA256SUMS
+          for arch in amd64 arm64; do
+            chmod +x "out/$arch/culprit"
+            tar -czf "dist/culprit-$VERSION-linux-$arch.tar.gz" LICENSE NOTICE LICENSES README.md config/prices.example.toml -C "out/$arch" culprit
+          done
+          cd dist
+          sha256sum ./*.tgz ./*.tar.gz | tee SHA256SUMS
+          [ "$PUBLISH" != true ] || cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
       - name: Draft the release
-        env:
-          GH_TOKEN: ${{ github.token }}
+        if: env.PUBLISH == 'true'
         run: gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes dist/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: env.PUBLISH != 'true'
+        with: { name: rehearsal, path: dist, retention-days: 3 }
