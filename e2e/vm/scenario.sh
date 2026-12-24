@@ -11,9 +11,9 @@ $IP netns exec peer $IP link set lo up; $IP netns exec peer $IP link set v1 up
 $IP netns exec peer $IP addr add 10.0.1.10/24 dev v1
 for a in 10.0.2.10 203.0.113.50 10.77.0.9 169.254.169.254; do $IP netns exec peer $IP addr add $a/32 dev v1; $IP route add $a via 10.0.1.10; done
 $IP route add 10.96.0.0/16 via 10.0.1.10
-$IP netns exec peer /bin/loads sink & $IP netns exec peer /bin/loads slow-sink & sleep 1
+$IP netns exec peer /bin/loads sink & $IP netns exec peer /bin/loads slow-sink & $IP netns exec peer /bin/loads rpc-server & sleep 1
 C=/sys/fs/cgroup; mkdir -p $C/shop; for g in $C $C/shop; do echo +memory > $g/cgroup.subtree_control; done
-for w in checkout-api image-resizer reports-worker web-frontend; do mkdir -p $C/shop/$w; done
+for w in checkout-api image-resizer reports-worker web-frontend search-api; do mkdir -p $C/shop/$w; done
 in_cg() { sh -c 'echo $$ > /sys/fs/cgroup/shop/$1/cgroup.procs; shift; exec "$@"' sh "$@"; }
 clean() { for f in $C/shop/*/cgroup.procs; do for p in $(cat $f); do kill -9 $p; done; done 2>/dev/null; sleep 1; }
 agent() { # name seconds [options]; returns once the probes are attached
@@ -26,11 +26,13 @@ probes() { ( t=0; while [ $t -lt $1 ]; do for w in checkout-api image-resizer re
 export UNIT=$(loads calibrate)
 
 in_cg checkout-api checkout v1 50 & in_cg image-resizer loads resizer 50 &
-in_cg reports-worker loads reports 50 10.0.1.10 & in_cg web-frontend loads frontend 50 & probes 45; sleep 3
+in_cg reports-worker loads reports 50 10.0.1.10 & in_cg web-frontend loads frontend 50 &
+in_cg search-api loads api 50 10.0.1.10 20 & probes 45; sleep 3
 agent baseline 40; fin; clean
 
 in_cg checkout-api checkout v2 95 & in_cg image-resizer loads resizer 95 &
-in_cg reports-worker loads reports 95 10.0.2.10 & in_cg web-frontend loads frontend 95 & probes 90; sleep 3
+in_cg reports-worker loads reports 95 10.0.2.10 & in_cg web-frontend loads frontend 95 &
+in_cg search-api loads api 95 10.0.1.10 60 & probes 90; sleep 3 # three times the requests
 agent incident 50 --baseline $O/baseline/report.json
 cp /bin/loads /tmp/.kworker-upd; in_cg web-frontend /tmp/.kworker-upd miner-sim 75 203.0.113.50 &
 fin

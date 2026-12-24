@@ -17,6 +17,13 @@ pub const NOT_SAMPLED: &str = "[not sampled]";
 /// Below this a relative change is noise, not news.
 const MIN_DELTA_USD_MONTH: f64 = 0.50;
 const REGRESSION: f64 = 0.40;
+/// Bytes a second below which traffic says nothing about how much there is to do.
+const LEAST_TRAFFIC: f64 = 100.0;
+/// Functions a report lists for each workload.
+const KEPT_FUNCTIONS: usize = 8;
+/// How much of its cost a workload may move to other functions and still be said
+/// to do the same.
+const SAME_MIX: f64 = 0.20;
 pub const SUSPICIOUS: u32 = 60;
 /// runc before 1.2 runs from a copy of itself in memory, so that no container can
 /// overwrite the original (CVE-2019-5736).
@@ -97,6 +104,11 @@ pub struct WorkloadReport {
     /// Only then may traffic be compared or teach what is normal.
     #[serde(default = "yes")]
     pub traffic_exact: bool,
+    /// Bytes a second to and from everybody: how much the workload had to do.
+    #[serde(default)]
+    pub sent_per_second: f64,
+    #[serde(default)]
+    pub received_per_second: f64,
     pub usd_month: f64,
     pub baseline_usd_month: Option<f64>,
     pub verdict: Verdict,
@@ -370,6 +382,9 @@ fn one(
     });
 
     let total = cpu_usd + memory_usd + net_usd;
+    let rate =
+        |of: fn(&TrafficCost) -> u64| traffic.iter().map(of).sum::<u64>() as f64 / win.seconds;
+    let (sent, received) = (rate(|t| t.tx_bytes), rate(|t| t.rx_bytes));
     let counted = win.quality.overhead.level < Level::EstimatedNetwork;
     let traffic_exact = counted && !w.unsettled;
     let (mut verdict, mut explanation) = verdict(
@@ -378,6 +393,8 @@ fn one(
             memory: memory_usd,
             memory_gib,
             net: net_usd,
+            sent,
+            received,
             exact: traffic_exact,
             why_not: if counted {
                 "some of it went to a node we had just discovered"
@@ -410,7 +427,7 @@ fn one(
         .flat_map(|p| p.connects.keys().map(|(a, port, _)| format!("{a}:{port}")))
         .collect();
     let known_habits = w.processes.values().flat_map(|p| habits(cfg, p)).collect();
-    functions.truncate(8);
+    functions.truncate(KEPT_FUNCTIONS);
     WorkloadReport {
         name: w.name.clone(),
         pods: w.pods.clone(),
@@ -420,6 +437,8 @@ fn one(
         memory_usd_month: memory_usd,
         net_usd_month: net_usd,
         traffic_exact,
+        sent_per_second: sent,
+        received_per_second: received,
         usd_month: total,
         baseline_usd_month: base.map(|b| b.usd_month),
         verdict,
@@ -612,9 +631,56 @@ struct Totals {
     memory: f64,
     memory_gib: f64,
     net: f64,
+    sent: f64,
+    received: f64,
     exact: bool,
     /// Why traffic cannot be compared, when it is not exact.
     why_not: &'static str,
+}
+
+/// Whether spending so much more is a regression.
+pub fn grew(delta: f64, before: f64) -> bool {
+    delta >= MIN_DELTA_USD_MONTH && delta >= before * REGRESSION
+}
+
+/// How many times as much a workload had to do as normally, if that shows: bytes
+/// both sent and received have grown, and it spends its time on the same
+/// functions in the same proportions. More bytes one way only, or another mix,
+/// is something that has changed in the program.
+fn more_to_do(now: &Totals, functions: &[FunctionCost], b: &WorkloadReport) -> Option<f64> {
+    if !(now.exact && b.traffic_exact) {
+        return None;
+    }
+    let times = |now: f64, before: f64| (before >= LEAST_TRAFFIC).then(|| now / before);
+    let times =
+        times(now.sent, b.sent_per_second)?.min(times(now.received, b.received_per_second)?);
+    let (all, all_before) = (now.cpu, b.cpu_usd_month);
+    if times <= 1.0 || all <= 0.0 || all_before <= 0.0 {
+        return None;
+    }
+    // Half the sum of all differences between the shares: what has moved. The
+    // baseline keeps the largest functions, so the others count as one.
+    let names: BTreeSet<&str> = b
+        .functions
+        .iter()
+        .chain(functions.iter().take(KEPT_FUNCTIONS))
+        .map(|f| f.name.as_str())
+        .collect();
+    let (mut moved, mut noise, mut rest) = (0.0, 0.0, 0.0);
+    for name in names {
+        let of = |all: &[FunctionCost]| {
+            let f = all.iter().find(|f| f.name == name);
+            f.map_or((0.0, 0.0), |f| (f.usd_month, f.error))
+        };
+        let ((usd, error), (before, _)) = (of(functions), of(&b.functions));
+        let (share, share_before) = (usd / all, before / all_before);
+        moved += (share - share_before).abs();
+        rest += share - share_before;
+        // What sampling alone moves: 0.8 standard deviations on average.
+        noise += 0.8 * share * error / 1.96;
+    }
+    let moved = (moved + rest.abs()) / 2.0;
+    (moved <= SAME_MIX + noise / 2.0).then_some(times)
 }
 
 /// Security first, then cost. Traffic is compared only while it is counted
@@ -658,31 +724,51 @@ fn verdict(
         let what = format!("CPU cost matches the baseline, traffic not compared because {why}");
         (now.cpu, b.cpu_usd_month, what)
     };
-    let delta = total - before;
-    let grew =
-        |delta: f64, before: f64| delta >= MIN_DELTA_USD_MONTH && delta >= before * REGRESSION;
-    if !grew(delta, before) {
-        // On its own, or a leak in a program that is busy otherwise goes unseen.
-        let memory = now.memory - b.memory_usd_month;
-        if grew(memory, b.memory_usd_month) {
+    // What more work explains is expected. Only what goes beyond it is judged.
+    let times = more_to_do(now, functions, b).unwrap_or(1.0);
+    let beyond = |now: f64, before: f64| now - before * times;
+    let too_much = |now: f64, before: f64| grew(beyond(now, before), before * times);
+    // CPU also on its own, or traffic that costs much more hides a slow function;
+    // and memory, or a leak in a busy program goes unseen.
+    let cpu_alone = too_much(now.cpu, b.cpu_usd_month);
+    if !too_much(total, before) && !cpu_alone {
+        if too_much(now.memory, b.memory_usd_month) {
             let text = format!(
-                "uses {:.2} GiB of memory, {:.2} before: ${memory:.2}/month more; {quiet}",
-                now.memory_gib, b.memory_gib
+                "uses {:.2} GiB of memory, {:.2} before: ${:.2}/month more; {quiet}",
+                now.memory_gib,
+                b.memory_gib,
+                now.memory - b.memory_usd_month
             );
             return (Verdict::MemoryGrowth, text);
         }
+        if grew(total - before, before) {
+            let text = format!(
+                "{times:.1} times the traffic and the same mix of functions: more to do, \
+                 not a change in the program (${:.2}/month more); {quiet}",
+                total - before
+            );
+            return (Verdict::Normal, text);
+        }
         return (Verdict::Normal, format!("{what}; {quiet}"));
     }
-    let grew = |f: &FunctionCost| f.usd_month - f.baseline_usd_month.unwrap_or(0.0);
-    if now.cpu - b.cpu_usd_month >= delta / 2.0 {
-        let top = functions.iter().max_by(|a, b| grew(a).total_cmp(&grew(b)));
+    let on_top = if times > 1.0 {
+        format!(", on top of {times:.1} times the traffic")
+    } else {
+        String::new()
+    };
+    let delta = beyond(total, before);
+    let cpu = beyond(now.cpu, b.cpu_usd_month);
+    if cpu >= delta / 2.0 {
+        let more = |f: &FunctionCost| beyond(f.usd_month, f.baseline_usd_month.unwrap_or(0.0));
+        let top = functions.iter().max_by(|a, b| more(a).total_cmp(&more(b)));
         let text = top.map_or_else(String::new, |f| {
             let at = f
                 .location
                 .as_ref()
                 .map(|l| format!(" at {l}"))
                 .unwrap_or_default();
-            format!("{}{at} explains {}; {quiet}", f.name, part(grew(f), delta))
+            let of = part(more(f), delta.max(cpu));
+            format!("{}{at} explains {of}{on_top}; {quiet}", f.name)
         });
         return (Verdict::CodeRegression, text);
     }
@@ -692,19 +778,16 @@ fn verdict(
             .find(|t| t.class == c)
             .map_or(0.0, |t| t.usd_month)
     };
-    let grew = |t: &TrafficCost| t.usd_month - old(&t.class);
-    let top = traffic.iter().max_by(|a, b| grew(a).total_cmp(&grew(b)));
+    let more = |t: &TrafficCost| beyond(t.usd_month, old(&t.class));
+    let top = traffic.iter().max_by(|a, b| more(a).total_cmp(&more(b)));
     let text = top.map_or_else(String::new, |t| {
         let by = t
             .top_function
             .as_ref()
             .map(|f| format!(", sent by {f}"))
             .unwrap_or_default();
-        format!(
-            "{} traffic{by} explains {}; {quiet}",
-            t.class,
-            part(grew(t), delta)
-        )
+        let of = part(more(t), delta);
+        format!("{} traffic{by} explains {of}{on_top}; {quiet}", t.class)
     });
     (Verdict::CostlyTraffic, text)
 }
@@ -906,6 +989,86 @@ mod tests {
         assert_eq!(judged("system.slice/not-containerd.service", 0), attack);
     }
 
+    /// CPU seconds, samples of three functions, bytes sent and received.
+    fn service(cpu: f64, mix: [u64; 3], sent: u64, received: u64) -> Workload {
+        let [a, b, c] = mix;
+        let mut w = workload(cpu, &[("parse", a), ("search", b), ("render", c)]);
+        w.traffic.insert(0, (sent, received));
+        w
+    }
+
+    #[test]
+    fn a_busy_day_is_no_regression_but_a_change_on_a_busy_day_is() {
+        let normal = run(service(20.0, [300, 500, 200], 9 << 20, 1 << 20), None);
+        let verdict = |w: Workload| {
+            let r = run(w, Some(&normal));
+            let w = &r.workloads[0];
+            (w.verdict, w.explanation.clone())
+        };
+        // Everything three times.
+        let (v, why) = verdict(service(60.0, [900, 1500, 600], 27 << 20, 3 << 20));
+        assert_eq!(v, Verdict::Normal, "{why}");
+        assert!(why.starts_with("3.0 times the traffic"), "{why}");
+        // Few samples: the mix looks a bit different by chance.
+        let (v, why) = verdict(service(60.0, [6, 17, 5], 27 << 20, 3 << 20));
+        assert_eq!(v, Verdict::Normal, "{why}");
+
+        let is = |want, w: Workload, what: &str| {
+            let (v, why) = verdict(w);
+            assert_eq!(v, want, "{what}: {why}");
+        };
+        let code = Verdict::CodeRegression;
+        let mix = [900, 1500, 600];
+        is(
+            code,
+            service(60.0, mix, 9 << 20, 1 << 20),
+            "the same traffic",
+        );
+        is(
+            Verdict::CostlyTraffic,
+            service(60.0, mix, 27 << 20, 1 << 20),
+            "larger answers to as many questions",
+        );
+        is(
+            code,
+            service(120.0, mix, 27 << 20, 3 << 20),
+            "dearer per byte",
+        );
+        let (_, why) = verdict(service(120.0, mix, 27 << 20, 3 << 20));
+        assert!(why.contains("on top of 3.0 times the traffic"), "{why}");
+        is(
+            code,
+            service(40.0, [300, 1500, 200], 9 << 20, 1 << 20),
+            "small beside its traffic",
+        );
+        let other = service(60.0, [900, 500, 1600], 27 << 20, 3 << 20);
+        // Most of the dollars are traffic, so that is the cause named.
+        is(Verdict::CostlyTraffic, other, "another function took over");
+        let mut guess = service(60.0, mix, 27 << 20, 3 << 20);
+        guess.unsettled = true;
+        is(code, guess, "traffic not known exactly");
+    }
+
+    #[test]
+    fn memory_may_grow_with_the_work_but_not_beyond() {
+        let with = |times: u64, gib: f64| {
+            let n = times;
+            let mut w = service(
+                20.0 * n as f64,
+                [300 * n, 500 * n, 200 * n],
+                n << 20,
+                n << 20,
+            );
+            w.memory_gib = gib;
+            w
+        };
+        let base = run_with_memory(with(1, 1.0), None);
+        let day = run_with_memory(with(3, 2.9), Some(&base));
+        assert_eq!(day.workloads[0].verdict, Verdict::Normal);
+        let leak = run_with_memory(with(3, 5.0), Some(&base));
+        assert_eq!(leak.workloads[0].verdict, Verdict::MemoryGrowth);
+    }
+
     #[test]
     fn traffic_growth_is_not_blamed_on_code() {
         let base = run(workload(10.0, &[("a", 50)]), None);
@@ -1083,7 +1246,7 @@ mod tests {
             sent(1, false),
             sent(1, false),
         ] {
-            b.observe(&run(w, None), 2);
+            b.observe(&run(w, None), 2, 0);
         }
         let known = b.known(2);
         let r = analyze(&cfg(), &win(), &[sent(1, false)], &known);

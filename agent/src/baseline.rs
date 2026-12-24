@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::analyze::{FunctionCost, Known, Report, TrafficCost, Verdict, WorkloadReport};
+use crate::analyze::{grew, FunctionCost, Known, Report, TrafficCost, Verdict, WorkloadReport};
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct Baseline {
@@ -24,6 +24,37 @@ struct Learned {
     #[serde(default)]
     traffic_windows: u32,
     mean: WorkloadReport,
+    /// When it was last seen, in Unix seconds.
+    #[serde(default)]
+    seen: u64,
+    #[serde(default)]
+    shift: Option<Shift>,
+}
+
+/// A workload that has left its normal level. If it stays away, that is the new one.
+#[derive(Serialize, Deserialize)]
+struct Shift {
+    since: u64,
+    /// When it was last away.
+    last: u64,
+    windows: u32,
+    traffic_windows: u32,
+    mean: WorkloadReport,
+}
+
+const DAY: u64 = 24 * 3600;
+/// Back at the old level for this long, nights included: it did return.
+const RETURNED: u64 = DAY;
+/// A workload that is gone for this long is forgotten.
+const FORGET: u64 = 30 * DAY;
+
+/// What a window has taught.
+#[derive(Default)]
+pub struct Lesson {
+    /// Something has to be saved.
+    pub changed: bool,
+    /// Workloads whose level counts as normal from now on, and its dollars a month.
+    pub accepted: Vec<(String, f64)>,
 }
 
 /// A saved report, used as the reference for a one-shot run.
@@ -53,8 +84,13 @@ impl Baseline {
     /// drift cannot teach us that it is normal. Suspicious windows never count.
     /// CPU and traffic learn separately: a node that always sheds network detail
     /// still gets a CPU baseline, and never a wrong traffic one.
-    pub fn observe(&mut self, r: &Report, need: u32) -> bool {
-        let mut changed = false;
+    ///
+    /// A level that has lasted `accept` seconds is the new normal, whether higher
+    /// (the finding was open all the time) or lower (or a later return to the old
+    /// level would go unnoticed). Zero: never.
+    pub fn observe(&mut self, r: &Report, need: u32, accept: u64) -> Lesson {
+        let mut lesson = Lesson::default();
+        let now = r.unix_time;
         for w in &r.workloads {
             if w.verdict == Verdict::SuspiciousProcess {
                 continue;
@@ -66,22 +102,36 @@ impl Baseline {
                     windows: 0,
                     traffic_windows: 0,
                     mean: empty(&w.name),
+                    seen: now,
+                    shift: None,
                 });
+            let pause = now.saturating_sub(std::mem::replace(&mut l.seen, now));
+            if l.windows >= need && accept > 0 {
+                if let Some(usd) = follow(l, w, now, pause, need, accept) {
+                    lesson.accepted.push((w.name.clone(), usd));
+                }
+                lesson.changed |= l.shift.is_some();
+            }
             if l.windows < need {
                 l.windows += 1;
                 blend_cpu(&mut l.mean, w, f64::from(l.windows));
-                changed = true;
+                lesson.changed = true;
             }
             if w.traffic_exact && l.traffic_windows < need {
                 l.traffic_windows += 1;
                 blend_traffic(&mut l.mean, w, f64::from(l.traffic_windows));
-                changed = true;
+                lesson.changed = true;
             }
-            l.mean.usd_month =
-                l.mean.cpu_usd_month + l.mean.memory_usd_month + l.mean.net_usd_month;
-            l.mean.traffic_exact = l.traffic_windows >= need;
+            settle(&mut l.mean, l.traffic_windows >= need);
         }
-        changed
+        self.workloads.retain(|_, l| {
+            if l.seen == 0 {
+                l.seen = now; // written by a version that did not know
+            }
+            now.saturating_sub(l.seen) < FORGET
+        });
+        lesson.changed |= !lesson.accepted.is_empty();
+        lesson
     }
 
     /// Only workloads we have watched long enough.
@@ -98,6 +148,69 @@ impl Baseline {
     }
 }
 
+/// Keeps an eye on a workload that is away from its normal level. Returns the new
+/// level when it counts as normal.
+fn follow(
+    l: &mut Learned,
+    w: &WorkloadReport,
+    now: u64,
+    pause: u64,
+    need: u32,
+    accept: u64,
+) -> Option<f64> {
+    let exact = w.traffic_exact && l.mean.traffic_exact;
+    let level = |w: &WorkloadReport| w.cpu_usd_month + if exact { w.net_usd_month } else { 0.0 };
+    let (before, usd) = (level(&l.mean), level(w));
+    let away = w.verdict != Verdict::Normal || grew(before - usd, usd);
+    if away && l.shift.is_none() {
+        l.shift = Some(Shift {
+            since: now,
+            last: now,
+            windows: 0,
+            traffic_windows: 0,
+            mean: empty(&w.name),
+        });
+    }
+    let s = l.shift.as_mut()?;
+    if away {
+        s.last = now;
+    }
+    if now.saturating_sub(s.last) >= RETURNED || pause >= RETURNED {
+        l.shift = None;
+        return None;
+    }
+    s.windows += 1;
+    blend_cpu(&mut s.mean, w, f64::from(s.windows));
+    if w.traffic_exact {
+        s.traffic_windows += 1;
+        blend_traffic(&mut s.mean, w, f64::from(s.traffic_windows));
+    }
+    if now.saturating_sub(s.since) < accept || s.windows < need || !away {
+        return None;
+    }
+    let mut new = l.shift.take()?;
+    // What it was seen to do before is still known.
+    new.mean.known_exes.append(&mut l.mean.known_exes);
+    new.mean.known_peers.append(&mut l.mean.known_peers);
+    new.mean.known_habits.append(&mut l.mean.known_habits);
+    if new.traffic_windows < need && l.mean.traffic_exact {
+        // Too little of it was counted: what was known about traffic stays.
+        new.traffic_windows = l.traffic_windows;
+        new.mean.net_usd_month = l.mean.net_usd_month;
+        new.mean.sent_per_second = l.mean.sent_per_second;
+        new.mean.received_per_second = l.mean.received_per_second;
+        new.mean.traffic = std::mem::take(&mut l.mean.traffic);
+    }
+    (l.mean, l.traffic_windows) = (new.mean, new.traffic_windows.min(need));
+    settle(&mut l.mean, l.traffic_windows >= need);
+    Some(l.mean.usd_month)
+}
+
+fn settle(mean: &mut WorkloadReport, traffic_exact: bool) {
+    mean.usd_month = mean.cpu_usd_month + mean.memory_usd_month + mean.net_usd_month;
+    mean.traffic_exact = traffic_exact;
+}
+
 fn empty(name: &str) -> WorkloadReport {
     WorkloadReport {
         name: name.into(),
@@ -108,6 +221,8 @@ fn empty(name: &str) -> WorkloadReport {
         memory_usd_month: 0.0,
         net_usd_month: 0.0,
         traffic_exact: false,
+        sent_per_second: 0.0,
+        received_per_second: 0.0,
         usd_month: 0.0,
         baseline_usd_month: None,
         verdict: Verdict::Normal,
@@ -155,6 +270,8 @@ fn blend_cpu(m: &mut WorkloadReport, w: &WorkloadReport, n: f64) {
 
 fn blend_traffic(m: &mut WorkloadReport, w: &WorkloadReport, n: f64) {
     mix(&mut m.net_usd_month, w.net_usd_month, n);
+    mix(&mut m.sent_per_second, w.sent_per_second, n);
+    mix(&mut m.received_per_second, w.received_per_second, n);
     for t in &w.traffic {
         if !m.traffic.iter().any(|x| x.class == t.class) {
             m.traffic.push(TrafficCost {
@@ -196,7 +313,7 @@ mod tests {
         let mut b = Baseline::default();
         for usd in [10.0, 20.0, 30.0] {
             assert!(b.known(3).is_empty());
-            b.observe(&report("w", usd, "/a", "normal"), 3);
+            b.observe(&report("w", usd, "/a", "normal"), 3, 0);
         }
         assert!((b.known(3)["w"].usd_month - 20.0).abs() < 1e-9);
         assert_eq!(b.learning(3), 0);
@@ -205,11 +322,14 @@ mod tests {
     #[test]
     fn drift_and_attacks_do_not_become_normal() {
         let mut b = Baseline::default();
-        b.observe(&report("w", 10.0, "/a", "normal"), 2);
-        assert!(!b.observe(&report("w", 99.0, "/tmp/miner", "suspicious_process"), 2));
-        b.observe(&report("w", 10.0, "/b", "normal"), 2);
+        b.observe(&report("w", 10.0, "/a", "normal"), 2, 0);
         assert!(
-            !b.observe(&report("w", 500.0, "/c", "normal"), 2),
+            !b.observe(&report("w", 99.0, "/tmp/miner", "suspicious_process"), 2, 0)
+                .changed
+        );
+        b.observe(&report("w", 10.0, "/b", "normal"), 2, 0);
+        assert!(
+            !b.observe(&report("w", 500.0, "/c", "normal"), 2, 0).changed,
             "already frozen"
         );
         let k = b.known(2);
@@ -223,18 +343,95 @@ mod tests {
         let mut r = report("w", 10.0, "/a", "normal");
         r.workloads[0].traffic_exact = false;
         r.workloads[0].net_usd_month = 999.0;
-        b.observe(&r, 2);
-        b.observe(&r, 2);
+        b.observe(&r, 2, 0);
+        b.observe(&r, 2, 0);
         let k = b.known(2);
         assert_eq!((k["w"].cpu_usd_month, k["w"].net_usd_month), (10.0, 0.0));
         assert!(!k["w"].traffic_exact);
         // Traffic may catch up later, when there is budget for it.
         r.workloads[0].traffic_exact = true;
-        b.observe(&r, 2);
-        b.observe(&r, 2);
+        b.observe(&r, 2, 0);
+        b.observe(&r, 2, 0);
         let k = b.known(2);
         assert!(k["w"].traffic_exact);
         assert_eq!((k["w"].cpu_usd_month, k["w"].net_usd_month), (10.0, 999.0));
+    }
+
+    /// A day has 24 windows here. Returns the day on which a level was accepted.
+    fn days(b: &mut Baseline, days: std::ops::Range<u64>, usd: impl Fn(u64) -> f64) -> Option<u64> {
+        for hour in days.start * 24..days.end * 24 {
+            let known = b.known(24)["w"].usd_month;
+            let usd = usd(hour % 24);
+            let verdict = if grew(usd - known, known) {
+                "code_regression"
+            } else {
+                "normal"
+            };
+            let mut r = report("w", usd, "/a", verdict);
+            r.unix_time = hour * 3600;
+            let lesson = b.observe(&r, 24, 7 * DAY);
+            if !lesson.accepted.is_empty() {
+                return Some(hour / 24);
+            }
+        }
+        None
+    }
+
+    fn learned(usd: f64) -> Baseline {
+        let mut b = Baseline::default();
+        for hour in 0..24 {
+            let mut r = report("w", usd, "/a", "normal");
+            r.unix_time = 24 * 3600 + hour * 3600;
+            b.observe(&r, 24, 7 * DAY);
+        }
+        b
+    }
+
+    #[test]
+    fn a_level_that_lasts_a_week_is_normal_whether_higher_or_lower() {
+        let mut b = learned(10.0);
+        assert_eq!(days(&mut b, 2..20, |_| 20.0), Some(9));
+        assert!((b.known(24)["w"].usd_month - 20.0).abs() < 1e-9);
+        assert_eq!(
+            days(&mut b, 10..30, |_| 10.0),
+            Some(17),
+            "somebody fixed it"
+        );
+        assert!((b.known(24)["w"].usd_month - 10.0).abs() < 1e-9);
+        // Dearer by day only: still a new level, not one that ends every night.
+        let by_day = |hour| if (8..20).contains(&hour) { 30.0 } else { 10.0 };
+        assert_eq!(days(&mut b, 18..40, by_day), Some(25));
+        assert!((b.known(24)["w"].usd_month - 20.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn what_ends_before_leaves_no_trace() {
+        let mut b = learned(10.0);
+        assert_eq!(days(&mut b, 2..8, |_| 20.0), None);
+        assert_eq!(days(&mut b, 8..10, |_| 10.0), None);
+        assert!(b.workloads["w"].shift.is_none());
+        assert_eq!(days(&mut b, 10..16, |_| 20.0), None, "counted anew");
+        assert_eq!(b.known(24)["w"].usd_month, 10.0);
+        // An agent that was away for days has not seen what it would accept.
+        let mut b = learned(10.0);
+        assert_eq!(days(&mut b, 2..4, |_| 20.0), None);
+        assert_eq!(days(&mut b, 12..15, |_| 20.0), None);
+    }
+
+    #[test]
+    fn an_attack_never_becomes_normal_and_the_dead_are_forgotten() {
+        let mut b = learned(10.0);
+        for hour in 48..24 * 20 {
+            let mut r = report("w", 90.0, "/tmp/miner", "suspicious_process");
+            r.unix_time = hour * 3600;
+            assert!(b.observe(&r, 24, 7 * DAY).accepted.is_empty());
+        }
+        assert_eq!(b.known(24)["w"].usd_month, 10.0);
+        assert!(!b.known(24)["w"].known_exes.contains("/tmp/miner"));
+        let mut other = report("x", 1.0, "/b", "normal");
+        other.unix_time = 24 * 3600 * 60;
+        b.observe(&other, 24, 7 * DAY);
+        assert_eq!(b.workloads.keys().collect::<Vec<_>>(), ["x"]);
     }
 
     #[test]
@@ -243,7 +440,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let f = dir.join("baseline.json");
         let mut b = Baseline::load(&f).unwrap();
-        b.observe(&report("w", 7.0, "/a", "normal"), 1);
+        b.observe(&report("w", 7.0, "/a", "normal"), 1, 0);
         b.save(&f).unwrap();
         assert_eq!(Baseline::load(&f).unwrap().known(1)["w"].usd_month, 7.0);
         fs::write(&f, "{").unwrap();

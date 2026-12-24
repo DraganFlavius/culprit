@@ -334,6 +334,7 @@ fn once(a: &Args, cfg: Config) -> Result<()> {
 fn daemon(a: &Args, cfg: Config) -> Result<()> {
     let length = Duration::from_secs(cfg.agent.window_seconds);
     let (need, confirm) = (cfg.agent.learn_windows, cfg.agent.confirm_windows);
+    let accept = u64::from(cfg.agent.accept_after_days) * 24 * 3600;
     let file = a.out.join("baseline.json");
     let mut baseline = Baseline::load(&file)?;
     let mut exporters = export::Exporters::start(&cfg, &a.out)?;
@@ -359,12 +360,20 @@ fn daemon(a: &Args, cfg: Config) -> Result<()> {
             println!("{line}");
         }
         // A window cut short by shutdown is not a typical one.
-        if !STOP.load(Ordering::Relaxed) && baseline.observe(&r, need) {
+        if STOP.load(Ordering::Relaxed) {
+            break;
+        }
+        let learning = baseline.learning(need);
+        let lesson = baseline.observe(&r, need, accept);
+        if lesson.changed {
             baseline.save(&file)?;
-            let left = baseline.learning(need);
-            if left == 0 {
-                eprintln!("baseline learned for all workloads seen so far");
-            }
+        }
+        if learning > 0 && baseline.learning(need) == 0 {
+            eprintln!("baseline learned for all workloads seen so far");
+        }
+        for (name, usd) in lesson.accepted {
+            let days = accept / 24 / 3600;
+            eprintln!("{name}: ${usd:.2}/month for {days} days is its normal cost from now on");
         }
     }
     exporters.finish(EXPORT_GRACE);

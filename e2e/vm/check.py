@@ -38,11 +38,13 @@ def number(text, key):
 base, inc, late = report("baseline"), report("incident"), report("late-start")
 check("healthy shop raises nothing", all(w["verdict"] == "normal" for w in base["workloads"]))
 want = {"web-frontend": "suspicious_process", "checkout-api": "code_regression",
-        "reports-worker": "costly_traffic", "image-resizer": "normal"}
+        "reports-worker": "costly_traffic", "image-resizer": "normal", "search-api": "normal"}
 for r, when in ((inc, "incident"), (late, "agent started after the attacker")):
     for w, v in want.items():
         got = workload(r, f"shop/{w}")
         check(f"{when}: {w} is {v}", got["verdict"] == v, got["explanation"])
+busy = workload(inc, "shop/search-api")
+check("three times the requests are more work, not a regression", busy["cpu_usd_month"] > 2 * busy["baseline_usd_month"] and "same mix of functions" in busy["explanation"], busy["explanation"])
 check("the guilty function is named", "verify_token" in workload(inc, "shop/checkout-api")["explanation"])
 sig = workload(report("signals"), "shop/image-resizer")
 why = " ".join(x for k in sig["risks"] for x in k["reasons"])
