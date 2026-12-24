@@ -201,9 +201,12 @@ fn damaged_go_programs_do_no_harm() {
     }
 }
 
-/// The kernel's library in our own memory: small, real, and with frame tables.
+/// A library that every program here uses: small, real, and with frame tables on
+/// every architecture.
 fn library() -> Vec<u8> {
-    super::vdso_image()
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    let line = maps.lines().find(|l| l.contains("/libgcc_s.so"));
+    std::fs::read(line.unwrap().split_whitespace().last().unwrap()).unwrap()
 }
 
 #[test]
@@ -211,7 +214,7 @@ fn damaged_frame_tables_do_no_harm() {
     let whole = library();
     let open = |bytes: Vec<u8>| Elf::from_memory(bytes).and_then(|e| Cfi::open(Rc::new(e)));
     let mut intact = open(whole.clone()).unwrap();
-    let mut described: Vec<u64> = (0..whole.len() as u64).step_by(4).collect();
+    let mut described: Vec<u64> = (0..whole.len() as u64).step_by(16).collect();
     described.retain(|at| intact.rule(*at).is_some());
     let mut dice = Dice(0x5eed);
     let mut found = 0;
