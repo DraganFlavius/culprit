@@ -55,7 +55,7 @@ flowchart LR
 
 **Read symbols in a process of its own.** The library that reads symbols and DWARF maps files into memory and trusts the sizes they state. A file cut short at the wrong moment, or 16 KB that claim to unpack to 32 TB, end the process that reads them. So a helper without any rights reads them. It gets open files, not paths, and when one ends it, only that file has fewer details.
 
-**More work is not a regression.** When a workload sends and receives three times as much and spends its CPU on the same functions in the same proportions, three times the cost is expected, and only what goes beyond it is judged. More bytes one way only, or another mix of functions, is a change in the program.
+**More work is not a regression.** When a workload sends and receives three times as much and spends its CPU on the same functions in the same proportions, three times the cost is expected, and only what goes beyond it is judged. More bytes one way only, or another mix of functions, is a change in the program. If the budget did not allow to count the traffic, the report says that the question is open instead of accusing the program.
 
 **Follow what lasts.** A new level of cost, higher or lower, is the normal one after a week (`accept_after_days`). So a release that is meant to cost more does not stay red forever, and a fix sets the bar lower. An attack never becomes normal.
 

@@ -227,6 +227,7 @@ fn empty(name: &str) -> WorkloadReport {
         baseline_usd_month: None,
         verdict: Verdict::Normal,
         explanation: String::new(),
+        undecided: false,
         functions: vec![],
         traffic: vec![],
         risks: vec![],
