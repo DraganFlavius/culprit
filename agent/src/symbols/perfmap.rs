@@ -28,13 +28,24 @@ pub struct PerfMap {
 impl PerfMap {
     pub fn open(pid: u32) -> Option<Self> {
         let inner = process::inner_pid(pid)?;
-        let file = process::open_inside(pid, &format!("tmp/perf-{inner}.map"))?;
+        Self::of(process::open_inside(pid, &format!("tmp/perf-{inner}.map"))?)
+    }
+
+    pub fn of(file: File) -> Option<Self> {
         Some(Self {
             inode: file.metadata().ok()?.ino(),
             file,
             read: 0,
             code: BTreeMap::new(),
         })
+    }
+
+    /// Whether newly written names have been taken in. Cheap when there are none, so
+    /// it can be asked for every sample: a runtime reuses the place of old code at
+    /// once, and the old name would get the cost of the new function.
+    pub fn catch_up(&mut self) -> bool {
+        let before = self.read;
+        self.refresh() && self.read != before
     }
 
     /// Takes in what was appended. False when the file must be opened again.
@@ -44,6 +55,9 @@ impl PerfMap {
         };
         if meta.ino() != self.inode || meta.nlink() == 0 || meta.len() < self.read {
             return false;
+        }
+        if meta.len() == self.read {
+            return true;
         }
         let stop = meta.len().min(self.read + MAX_ROUND);
         let mut chunk = vec![0u8; 256 << 10];
@@ -301,13 +315,7 @@ mod tests {
         use std::io::Write;
         let path = std::env::temp_dir().join(format!("crp-{}", std::process::id()));
         let mut w = File::create(&path).unwrap();
-        let file = File::open(&path).unwrap();
-        let mut m = PerfMap {
-            inode: file.metadata().unwrap().ino(),
-            file,
-            read: 0,
-            code: BTreeMap::new(),
-        };
+        let mut m = PerfMap::of(File::open(&path).unwrap()).unwrap();
         write!(w, "1000 100 Stub:a\n0x1100 100 Stub:b\nnonsense\n1200 1").unwrap();
         assert!(m.refresh());
         assert_eq!(m.find(0x10ff).unwrap().name, "Stub:a");

@@ -34,7 +34,7 @@ Settings: 49 CPU samples a second and core, one traffic sample per 64 KiB but at
 
 Medians of eight pairs, with the range. Every range for latency includes zero. The flood is the one load that clearly pays, until the budget makes the agent count less exactly.
 
-The agent itself used 0.04% to 0.12% of a 2-vCPU node under the normal load of the tests, and at most 34 MiB of memory. The buffer for samples adds 512 KiB per core in the kernel, 2 MiB at least.
+The agent itself used 0.04% to 0.12% of a 2-vCPU node under the normal load of the tests, and at most 85 MiB of memory with the helper that reads symbols, on a machine where everything a CI runner does is running. The buffer for samples adds 512 KiB per core in the kernel, 2 MiB at least.
 
 ### Laptop, 23 December 2026, an earlier version
 

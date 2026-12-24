@@ -211,6 +211,7 @@ impl Symbols {
             .remove(&tgid)
             .filter(|t| t.exe == exe)
             .unwrap_or_else(|| Target::new(tgid, exe));
+        t.catch_up();
         let (places, missed) = self.walk(&mut t, seen);
         let code: Vec<u64> = places
             .iter()
@@ -513,6 +514,13 @@ impl Target {
             map: None,
             current: false,
             again: LOOK_AGAIN,
+        }
+    }
+
+    /// Names found earlier in this round may belong to code that is gone.
+    fn catch_up(&mut self) {
+        if self.current && self.map.as_mut().is_some_and(PerfMap::catch_up) {
+            self.moving.clear();
         }
     }
 
@@ -1015,6 +1023,31 @@ mod tests {
             group(frame(Origin::Program, v8, false), "node"),
             "[javascript garbage collector]"
         );
+    }
+
+    #[test]
+    fn code_that_takes_the_place_of_other_code_gets_its_own_name() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("crn-{}", std::process::id()));
+        let mut w = File::create(&path).unwrap();
+        writeln!(w, "1000 100 JS:*priceItems /app/shop.js:1:1").unwrap();
+        let mut t = Target::new(std::process::id(), "/usr/bin/node");
+        t.map = PerfMap::of(File::open(&path).unwrap());
+        t.current = true; // read once in this round already
+        let ask = |t: &mut Target| {
+            t.catch_up();
+            if let Some(known) = t.moving.get(&0x1010) {
+                return known[0].name.clone();
+            }
+            let f = t.mapped(0x1010).unwrap();
+            t.moving.insert(0x1010, vec![f.clone()]);
+            f.name
+        };
+        assert_eq!(ask(&mut t), "priceItems (app/shop.js)");
+        writeln!(w, "1000 80 JS:*sendInvoices /app/shop.js:9:1").unwrap();
+        assert_eq!(ask(&mut t), "sendInvoices (app/shop.js)");
+        assert_eq!(t.moving.len(), 1, "nothing new, nothing forgotten");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
