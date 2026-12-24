@@ -47,8 +47,10 @@ for w in ("shop/reports/worker", "shop/sessions/worker", "shop/cache/cache"):
 extra = [e for e in events if (e["workload"], e["to"]) not in (("shop/web/web", "suspicious_process"), ("shop/checkout/api", "code_regression"))]
 check("nothing else in the cluster was accused", not extra, str([(e["workload"], e["to"], e["explanation"]) for e in extra]))
 
-caps = int((out / "caps").read_text().split("CapEff:")[1].split()[0], 16)
-check("runs without CAP_SYS_ADMIN", not caps >> 21 & 1, f"{caps:#x}")
+caps = {l.split()[0]: l for l in (out / "caps").read_text().splitlines()}
+held = {who: int(l.split("CapEff:")[1].split()[0], 16) for who, l in caps.items()}
+check("runs without CAP_SYS_ADMIN", "daemon" in held and not held["daemon"] >> 21 & 1, f"{held['daemon']:#x}")
+check("the process that reads other people's files has no capability", held.get("read-symbols") == 0 and "Seccomp: 2" in " ".join(caps["read-symbols"].split()), caps.get("read-symbols"))
 check("agent never restarted", (out / "restarts").read_text() == "0")
 o = q["overhead"]
 print(f"info  overhead {o['probes_percent']:.2f}% probes + {o['daemon_percent']:.2f}% daemon, level {o['level']}")
