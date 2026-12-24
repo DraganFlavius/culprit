@@ -41,7 +41,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
@@ -65,9 +65,12 @@ jobs:
       - name: Export to a real ClickHouse and a real OpenTelemetry collector
         if: success() || failure()
         run: e2e/export/run.sh
+      - name: Install, incident, upgrade and removal on k3s
+        if: success() || failure()
+        run: e2e/k3s/run.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
-        with: { name: "languages-${{ matrix.os }}", path: "target/languages\ntarget/host\n!target/host/bin", retention-days: 14 }
+        with: { name: "languages-${{ matrix.os }}", path: "target/languages\ntarget/host\ntarget/k3s\n!target/*/bin\n!target/k3s/shop\n!target/k3s/kubeconfig", retention-days: 14 }
 
   end-to-end:
     runs-on: ubuntu-24.04

@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::analyze::{grew, FunctionCost, Known, Report, TrafficCost, Verdict, WorkloadReport};
 
@@ -67,13 +67,7 @@ pub fn known(r: &Report) -> Known {
 
 impl Baseline {
     pub fn load(path: &Path) -> Result<Self> {
-        match fs::read_to_string(path) {
-            Ok(t) => serde_json::from_str(&t).with_context(|| {
-                format!("{} is damaged; delete it to learn again", path.display())
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
-        }
+        load_state(path)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -292,6 +286,26 @@ fn blend_traffic(m: &mut WorkloadReport, w: &WorkloadReport, n: f64) {
 }
 
 /// A crash leaves either the old file or the new one, never half of one.
+/// What was saved before, or a fresh start. A node that lost power can leave half a
+/// file behind: it is put aside, or the agent would never start there again.
+pub fn load_state<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    serde_json::from_slice(&bytes).or_else(|e| {
+        let aside = path.with_extension("damaged");
+        fs::rename(path, &aside).with_context(|| format!("move {} away", path.display()))?;
+        eprintln!(
+            "{} is damaged ({e}); starting anew, it is kept as {}",
+            path.display(),
+            aside.display()
+        );
+        Ok(T::default())
+    })
+}
+
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     let tmp = path.with_extension("tmp");
     fs::write(&tmp, data).with_context(|| format!("write {}", tmp.display()))?;
@@ -440,7 +454,7 @@ mod tests {
     }
 
     #[test]
-    fn survives_a_restart_and_refuses_a_damaged_file() {
+    fn survives_a_restart_and_a_damaged_file() {
         let dir = std::env::temp_dir().join(format!("crb-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let f = dir.join("baseline.json");
@@ -449,7 +463,14 @@ mod tests {
         b.save(&f).unwrap();
         assert_eq!(Baseline::load(&f).unwrap().known(1)["w"].usd_month, 7.0);
         fs::write(&f, "{").unwrap();
-        assert!(Baseline::load(&f).is_err());
+        // Learning again is better than an agent that never starts on that node.
+        assert!(Baseline::load(&f).unwrap().workloads.is_empty());
+        let aside = f.with_extension("damaged");
+        assert_eq!(
+            fs::read(aside).unwrap(),
+            b"{",
+            "kept for whoever wants to know"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 }

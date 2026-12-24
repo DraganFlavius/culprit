@@ -77,6 +77,12 @@ spec:
                 - SYS_PTRACE          # read other processes' executable names
                 - DAC_READ_SEARCH     # read binaries inside containers for symbols
                 - CHECKPOINT_RESTORE  # symbols of binaries deleted after start
+          # A process that hangs looks alive to Kubernetes. This asks whether it measures.
+          livenessProbe:
+            exec: { command: ["/culprit", "health", "--state", "/var/lib/culprit"] }
+            initialDelaySeconds: 60
+            periodSeconds: 60
+            timeoutSeconds: 10
           resources: {{ toJson .Values.resources }}
           volumeMounts:
             - { name: config, mountPath: /etc/culprit, readOnly: true }
