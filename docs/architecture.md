@@ -59,6 +59,6 @@ flowchart LR
 
 **Follow what lasts.** A new level of cost, higher or lower, is the normal one after a week (`accept_after_days`). So a release that is meant to cost more does not stay red forever, and a fix sets the bar lower. An attack never becomes normal.
 
-**Alarm rarely.** A cost change must last three windows, so a rollout or a cron job alarms nobody. An attack is reported at once. Work done by the container runtime itself is never called a regression, and what every container start does (runc in memory, a filter for devices) is no attack.
+**Alarm rarely.** A cost change must last three windows, so a rollout or a cron job alarms nobody. An attack is reported at once. Work done by the container runtime and by the host itself is never called a regression, and what every container start does (runc in memory, a filter for devices) is no attack.
 
 **Lose nothing silently.** A failed map insert is counted and shown. Exports go to disk first, survive an outage of the database, and are sent before the agent exits.

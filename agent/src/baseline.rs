@@ -263,6 +263,10 @@ fn blend_cpu(m: &mut WorkloadReport, w: &WorkloadReport, n: f64) {
         let now = w.functions.iter().find(|x| x.name == f.name);
         mix(&mut f.usd_month, now.map_or(0.0, |x| x.usd_month), n);
         mix(&mut f.cores, now.map_or(0.0, |x| x.cores), n);
+        // The more windows, the less is left to chance.
+        if let Some(now) = now {
+            f.error = now.error / n.sqrt();
+        }
     }
     m.known_exes.extend(w.known_exes.iter().cloned());
     m.known_peers.extend(w.known_peers.iter().cloned());

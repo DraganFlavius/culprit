@@ -97,9 +97,16 @@ pub struct Collector {
 
 /// A pod's own cgroup, outside its containers: the container runtime's helpers.
 const POD_RUNTIME: &str = "(pod)";
+/// Kernel threads, and whatever else is in no service and no container.
+const HOST: &str = "(host)";
 
-/// Whether a workload is what starts containers, not a container.
-pub fn is_runtime(workload: &str) -> bool {
+/// Whether a workload is part of the machine, not somebody's application: it gets
+/// busy with every container that starts, and nobody can roll it back.
+pub fn is_system(workload: &str) -> bool {
+    workload == HOST || starts_containers(workload)
+}
+
+pub fn starts_containers(workload: &str) -> bool {
     const SERVICES: [&str; 10] = [
         "containerd",
         "docker",
@@ -382,7 +389,7 @@ impl Collector {
             let host = rel.as_os_str().is_empty();
             return (
                 if host {
-                    "(host)".into()
+                    HOST.into()
                 } else {
                     rel.to_string_lossy().into_owned()
                 },

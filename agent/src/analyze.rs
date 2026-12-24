@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    collect::{is_runtime, Hits, Process, Workload, GIB},
+    collect::{is_system, starts_containers, Hits, Process, Workload, GIB},
     config::{Config, UNKNOWN},
     governor::{Level, Overhead},
 };
@@ -22,8 +22,8 @@ const LEAST_TRAFFIC: f64 = 100.0;
 /// Functions a report lists for each workload.
 const KEPT_FUNCTIONS: usize = 8;
 /// How much of its cost a workload may move to other functions and still be said
-/// to do the same.
-const SAME_MIX: f64 = 0.20;
+/// to do the same. Fixed work, such as waking up, weighs less on a busy day.
+const SAME_MIX: f64 = 0.25;
 pub const SUSPICIOUS: u32 = 60;
 /// runc before 1.2 runs from a copy of itself in memory, so that no container can
 /// overwrite the original (CVE-2019-5736).
@@ -368,7 +368,7 @@ fn one(
             if cfg.risk.trusts(&w.name) {
                 return None;
             }
-            let (score, reasons) = score(cfg, p, c, base, is_runtime(&w.name));
+            let (score, reasons) = score(cfg, p, c, base, starts_containers(&w.name));
             (score > 0).then(|| ProcessRisk {
                 pid: *pid,
                 exe: p.exe.clone(),
@@ -411,12 +411,12 @@ fn one(
         &risks,
         base,
     );
-    // The runtime's helpers get busy in every rollout. That is not the team's
-    // code, so only an attack counts there.
+    // They get busy in every rollout. That is not the team's code, so only an
+    // attack counts there.
     let cost = !matches!(verdict, Verdict::Normal | Verdict::SuspiciousProcess);
-    if cost && is_runtime(&w.name) {
+    if cost && is_system(&w.name) {
         verdict = Verdict::Normal;
-        explanation = format!("container runtime at work: {explanation}");
+        explanation = format!("the machine itself at work: {explanation}");
     }
 
     let known_exes = w
@@ -697,12 +697,12 @@ fn same_mix(cpu: f64, functions: &[FunctionCost], b: &WorkloadReport) -> bool {
             let f = all.iter().find(|f| f.name == name);
             f.map_or((0.0, 0.0), |f| (f.usd_month, f.error))
         };
-        let ((usd, error), (before, _)) = (of(functions), of(&b.functions));
+        let ((usd, error), (before, error_before)) = (of(functions), of(&b.functions));
         let (share, share_before) = (usd / cpu, before / b.cpu_usd_month);
         moved += (share - share_before).abs();
         rest += share - share_before;
         // `error` is 1.96 standard deviations, and 0.8 is what to expect.
-        chance += 0.8 * share * error / 1.96;
+        chance += 0.8 * (share * error + share_before * error_before) / 1.96;
     }
     (moved + rest.abs()) / 2.0 <= SAME_MIX + chance / 2.0
 }
@@ -995,6 +995,13 @@ mod tests {
         let busy = run(named(workload(40.0, &[("init", 200)])), Some(&base));
         assert_eq!(busy.workloads[0].verdict, Verdict::Normal);
         assert!(busy.workloads[0].explanation.contains("init explains"));
+        let host = |mut w: Workload| {
+            w.name = "(host)".into();
+            w
+        };
+        let calm = run(host(workload(1.0, &[("kswapd", 5)])), None);
+        let busy = run(host(workload(40.0, &[("kswapd", 200)])), Some(&calm));
+        assert_eq!(busy.workloads[0].verdict, Verdict::Normal);
         let mut w = named(workload(40.0, &[("init", 200)]));
         w.processes.get_mut(&7).unwrap().exe = "/memfd:x (deleted)".into();
         w.processes.get_mut(&7).unwrap().bpf_loads = 1;
@@ -1025,6 +1032,7 @@ mod tests {
         assert_eq!(judged("system.slice/containerd.service", 1), attack);
         assert_eq!(judged("shop/checkout/api", 0), attack);
         assert_eq!(judged("system.slice/not-containerd.service", 0), attack);
+        assert_eq!(judged("(host)", 0), attack);
     }
 
     /// CPU seconds, samples of three functions, bytes sent and received.
