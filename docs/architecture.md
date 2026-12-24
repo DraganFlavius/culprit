@@ -3,12 +3,11 @@
 ```mermaid
 flowchart LR
   subgraph kernel [Kernel, ebpf/]
-    cpu[CPU samples, 49 Hz]
+    cpu[CPU and traffic samples]
     net[TCP and UDP bytes per socket]
     nat[Address translation]
     sig[exec, connect, open, bpf]
     maps[(Aggregating maps)]
-    cpu --> maps
     net --> maps
     nat --> net
   end
@@ -18,6 +17,7 @@ flowchart LR
     collect --> price
   end
   maps -- drained every 5 s --> collect
+  cpu -- ring buffer --> collect
   sig -- ring buffer --> collect
   k8s[Kubernetes API: names, zones] --> collect
   cg[cgroup v2: exact CPU] --> collect
@@ -36,7 +36,9 @@ flowchart LR
 
 ## Decisions worth knowing
 
-**Aggregate in the kernel.** Only rare security signals travel as events. CPU and bytes are summed in maps whose size is bounded by processes and traffic classes, never by ports or addresses.
+**Aggregate in the kernel what can be added up.** Bytes are summed in maps whose size is bounded by processes and traffic classes, never by ports or addresses. Only security signals and samples travel as events. Samples have a fixed rate per core: 49 a second for CPU and at most 40 for traffic, however busy the node is.
+
+**Find callers in user space.** Most programs keep no frame pointers. Stepping through their stacks needs large tables for every binary and library in use. They do not belong in kernel memory, so a sample carries the top of the stack instead, and the agent looks up the few instructions that really occur.
 
 **No race when draining.** Every aggregate key carries an epoch. The agent flips the epoch, waits, then reads and deletes keys no probe writes any more. Clearing a live map would lose what arrives in between.
 

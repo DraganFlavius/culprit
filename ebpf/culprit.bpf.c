@@ -3,7 +3,8 @@
 // behaves like an attacker.
 //
 // Rules this file keeps:
-//  * Aggregate in the kernel. Only rare security signals travel as events.
+//  * Aggregate in the kernel what can be added up: bytes, connections. Only
+//    security signals and samples travel as events, and samples have a fixed rate.
 //  * Every aggregate key carries the epoch. The daemon flips the epoch, waits,
 //    then reads and deletes keys no probe can touch any more: no clear() race.
 //  * Nothing is lost silently. A failed insert is counted, and for traffic the
@@ -29,7 +30,7 @@ char LICENSE[] SEC("license") = "Dual BSD/GPL";
 #define TCP_SYN_SENT 2
 #define IPPROTO_TCP 6
 #define IPPROTO_UDP 17
-#define EEXIST_NEG (-17)
+#define FLOW_SAMPLE_NS 25000000 // at most 40 traffic samples a second and CPU
 #define NAT_FRESH_SECONDS 180 // conntrack keeps an idle UDP flow this long
 #define NF_NAT_MANIP_DST 1
 #define NF_NAT_RANGE_MAP_IPS (1 << 0)
@@ -37,6 +38,7 @@ char LICENSE[] SEC("license") = "Dual BSD/GPL";
 
 const volatile __u32 AGENT_TGID = 0;
 const volatile __u32 UNKNOWN_ZONE = 0;
+const volatile __u32 COPY_STACKS = 1;
 
 // ----------------------------------------------- CO-RE views of the kernel ---
 
@@ -58,6 +60,9 @@ struct sock_common___cr {
 };
 struct sock___cr {
 	struct sock_common___cr __sk_common;
+};
+struct task_struct___cr {
+	unsigned int flags;
 };
 struct msghdr___cr {
 	void *msg_name;
@@ -131,6 +136,16 @@ struct path_buf {
 	char b[128];
 };
 
+struct Sample {
+	struct SampleHead h;
+	__u64 calls[SAMPLE_CALLS];
+	__u8 stack[SAMPLE_STACK];
+};
+struct DeepSample {
+	struct Sample s;
+	__u8 more[SAMPLE_MORE];
+};
+
 // ------------------------------------------------------------------- Maps ----
 
 struct {
@@ -140,19 +155,20 @@ struct {
 	__type(value, struct Ctrl);
 } CTRL SEC(".maps");
 
+// Emptied five times a second. The agent sets the size by the number of cores.
 struct {
-	__uint(type, BPF_MAP_TYPE_STACK_TRACE);
-	__uint(max_entries, 16384);
-	__uint(key_size, sizeof(__u32));
-	__uint(value_size, 127 * sizeof(__u64));
-} STACKS SEC(".maps");
+	__uint(type, BPF_MAP_TYPE_RINGBUF);
+	__uint(max_entries, 1024 * 1024);
+} SAMPLES SEC(".maps");
 
+// Processes whose callers the agent did not find in `stack`, and how far above its
+// start the rest begins.
 struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 32768);
-	__type(key, struct CpuKey);
-	__type(value, __u64);
-} CPU_SAMPLES SEC(".maps");
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, __u32);
+	__type(value, __u32);
+} DEEP SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_HASH);
@@ -160,13 +176,6 @@ struct {
 	__type(key, struct NetKey);
 	__type(value, struct NetVal);
 } NET_BYTES SEC(".maps");
-
-struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 16384);
-	__type(key, struct FlowKey);
-	__type(value, __u64);
-} FLOWS SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
@@ -217,7 +226,7 @@ struct {
 	__type(value, __u64);
 } DROPS SEC(".maps");
 
-enum { TICK_CPU, TICK_NET, TICK_TIME, ACC_STACK, SCRATCH_MAX };
+enum { TICK_CPU, TICK_NET, TICK_TIME, ACC_STACK, NEXT_STACK, SCRATCH_MAX };
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
 	__uint(max_entries, SCRATCH_MAX);
@@ -312,30 +321,121 @@ static __always_inline __u16 classify(const struct addr16 *a)
 	return c ? (__u16)*c : 0; // 0 = public internet
 }
 
+// ---------------------------------------------------------------- Samples ----
+
+#define PF_IO_WORKER 0x10
+#define PF_KTHREAD 0x200000
+
+// Reads where the current thread is in its program. Finding the callers is left
+// to the agent: most programs keep no frame pointers, and following them needs
+// tables that do not belong in the kernel.
+static __always_inline void snapshot(void *ctx, struct Sample *s, struct pt_regs *regs)
+{
+	__u64 from, rest;
+	long n;
+
+	bpf_probe_read_kernel(&s->h.ip, sizeof(s->h.ip), &PT_REGS_IP(regs));
+	bpf_probe_read_kernel(&s->h.sp, sizeof(s->h.sp), &PT_REGS_SP(regs));
+	bpf_probe_read_kernel(&s->h.fp, sizeof(s->h.fp), &PT_REGS_FP(regs));
+#if defined(__TARGET_ARCH_arm64)
+	bpf_probe_read_kernel(&s->h.lr, sizeof(s->h.lr), &PT_REGS_RET(regs));
+#else
+	s->h.lr = 0;
+#endif
+	bpf_get_current_comm(s->h.thread, sizeof(s->h.thread));
+	n = bpf_get_stack(ctx, s->calls, sizeof(s->calls), BPF_F_USER_STACK);
+	s->h.calls_len = n > 0 ? n / sizeof(__u64) : 0;
+	s->h.stack_len = s->h.more_at = s->h.more_len = 0;
+	if (!COPY_STACKS)
+		return;
+	from = s->h.sp - SAMPLE_BELOW;
+	if (!bpf_probe_read_user(s->stack, SAMPLE_STACK, (void *)from)) {
+		s->h.stack_len = SAMPLE_STACK;
+		return;
+	}
+	// The stack ends before that, and it ends with a page.
+	rest = 4096 - (from & 4095);
+	if (rest <= SAMPLE_STACK && !bpf_probe_read_user(s->stack, rest, (void *)from))
+		s->h.stack_len = rest;
+}
+
+static __always_inline void deeper(struct DeepSample *d, __u32 at)
+{
+	__u64 from = d->s.h.sp - SAMPLE_BELOW + at, len;
+
+	if (!COPY_STACKS)
+		return;
+	d->s.h.more_at = at;
+	if (!bpf_probe_read_user(d->more, SAMPLE_MORE, (void *)from)) {
+		d->s.h.more_len = SAMPLE_MORE;
+		return;
+	}
+	len = 4096 - (from & 4095);
+	if (bpf_probe_read_user(d->more, len, (void *)from))
+		return;
+	d->s.h.more_len = len;
+	if (!bpf_probe_read_user(d->more + len, 4096, (void *)(from + len)))
+		d->s.h.more_len = len + 4096;
+}
+
+static __always_inline struct SampleHead *begin_sample(void *ctx, __u32 tgid)
+{
+	struct task_struct *task = bpf_get_current_task_btf();
+	struct task_struct___cr *t = (void *)task;
+	struct SampleHead *h;
+	struct DeepSample *d;
+	struct Sample *s;
+	__u32 *at;
+
+	if (BPF_CORE_READ(t, flags) & (PF_KTHREAD | PF_IO_WORKER)) {
+		h = bpf_ringbuf_reserve(&SAMPLES, sizeof(*h), 0);
+		if (h) {
+			h->ip = h->sp = h->fp = h->lr = 0;
+			h->calls_len = h->stack_len = h->more_at = h->more_len = 0;
+			__builtin_memset(h->thread, 0, sizeof(h->thread));
+		}
+		return h;
+	}
+	at = bpf_map_lookup_elem(&DEEP, &tgid);
+	if (at) {
+		d = bpf_ringbuf_reserve(&SAMPLES, sizeof(*d), 0);
+		if (!d)
+			return 0;
+		snapshot(ctx, &d->s, (struct pt_regs *)bpf_task_pt_regs(task));
+		deeper(d, *at);
+		return &d->s.h;
+	}
+	s = bpf_ringbuf_reserve(&SAMPLES, sizeof(*s), 0);
+	if (!s)
+		return 0;
+	snapshot(ctx, s, (struct pt_regs *)bpf_task_pt_regs(task));
+	return &s->h;
+}
+
 // -------------------------------------------------------------------- CPU ----
 
 static __always_inline void cpu_sample(struct bpf_perf_event_data *ctx)
 {
 	__u64 id = bpf_get_current_pid_tgid();
 	struct Ctrl *c = ctrl();
-	struct CpuKey key = {};
+	struct SampleHead *s;
 
 	if (id == 0 || !c || !one_in(TICK_CPU, c->cpu_one_in)) // id 0: idle CPU
 		return;
 
-	key.tgid = id >> 32;
-	key.epoch = c->epoch;
-	key.cgroup = bpf_get_current_cgroup_id();
-	key.ustack = bpf_get_stackid(ctx, &STACKS, BPF_F_USER_STACK);
-	key.kstack = bpf_get_stackid(ctx, &STACKS, 0);
-	// A bucket collision loses the stack, never the sample.
-	if (key.ustack == EEXIST_NEG || key.kstack == EEXIST_NEG)
-		drop(DROP_STACK, 1);
-	if (key.ustack < 0)
-		key.ustack = -1;
-	if (key.kstack < 0)
-		key.kstack = -1;
-	bump(&CPU_SAMPLES, &key, 1, DROP_CPU);
+	s = begin_sample(ctx, id >> 32);
+	if (!s) {
+		drop(DROP_CPU, c->cpu_one_in);
+		return;
+	}
+	s->cgroup = bpf_get_current_cgroup_id();
+	s->weight = c->cpu_one_in;
+	s->tgid = id >> 32;
+	s->kind = SAMPLE_CPU;
+	s->class_id = 0;
+	s->peer_port = 0;
+	__builtin_memset(s->peer, 0, 16);
+	bpf_ringbuf_submit(s, BPF_RB_NO_WAKEUP);
 }
 
 SEC("perf_event")
@@ -463,31 +563,15 @@ static __always_inline int sock_tuple(struct sock___cr *sk, struct NatKey *key)
 
 // ---------------------------------------------------------------- Network ----
 
-// libc syscall wrappers are leaf functions without a frame, so a frame-pointer
-// walk silently skips whoever called send(). At syscall entry that caller's
-// return address is still on top of the user stack; user space validates it.
-static __always_inline __u64 syscall_caller(void)
-{
-	__u64 ret = 0;
-#if defined(__TARGET_ARCH_x86)
-	struct pt_regs *regs = (struct pt_regs *)bpf_task_pt_regs(bpf_get_current_task_btf());
-	__u64 sp = 0;
-
-	bpf_probe_read_kernel(&sp, sizeof(sp), &PT_REGS_SP(regs));
-	bpf_probe_read_user(&ret, sizeof(ret), (void *)sp);
-#endif
-	return ret;
-}
-
 // Moves what a socket accumulated into the window totals. `stack` is set only
 // when the current task is the one that moved the bytes.
 static __always_inline void commit(void *ctx, struct SockState *s, struct Ctrl *c, int stack)
 {
-	__u32 slot = ACC_STACK;
+	__u32 slot = ACC_STACK, slot_next = NEXT_STACK;
 	struct NetKey key = {};
 	struct NetVal *v, init;
-	__u64 bytes = s->tx + s->rx, whole, *acc;
-	struct FlowKey flow;
+	__u64 bytes = s->tx + s->rx, whole, now, *acc, *next;
+	struct SampleHead *flow;
 
 	s->epoch = c->epoch;
 	if (!bytes)
@@ -513,29 +597,35 @@ static __always_inline void commit(void *ctx, struct SockState *s, struct Ctrl *
 	if (!stack)
 		return;
 
-	// One stack per `stack_every` bytes on this CPU, weighted by those bytes.
+	// One sample per `stack_every` bytes on this CPU, weighted by those bytes. A
+	// fast sender reaches that thousands of times a second: then the time decides,
+	// and each sample stands for more.
 	acc = bpf_map_lookup_elem(&PERCPU, &slot);
-	if (!acc)
+	next = bpf_map_lookup_elem(&PERCPU, &slot_next);
+	if (!acc || !next)
 		return;
 	*acc += bytes;
 	if (*acc < c->stack_every)
 		return;
+	now = bpf_ktime_get_ns();
+	if (now < *next)
+		return;
+	*next = now + FLOW_SAMPLE_NS;
 	whole = *acc;
 	*acc = 0;
-	__builtin_memset(&flow, 0, sizeof(flow));
-	flow.cgroup = s->cgroup;
-	flow.tgid = s->tgid;
-	flow.class_id = key.class_id;
-	flow.epoch = c->epoch;
-	flow.peer_port = s->peer_port;
-	__builtin_memcpy(flow.peer, s->peer, 16);
-	flow.caller = syscall_caller();
-	flow.ustack = bpf_get_stackid(ctx, &STACKS, BPF_F_USER_STACK);
-	if (flow.ustack == EEXIST_NEG)
-		drop(DROP_STACK, 1);
-	if (flow.ustack < 0)
-		flow.ustack = -1;
-	bump(&FLOWS, &flow, whole, DROP_DETAIL);
+	flow = begin_sample(ctx, s->tgid);
+	if (!flow) {
+		drop(DROP_DETAIL, whole);
+		return;
+	}
+	flow->cgroup = s->cgroup;
+	flow->weight = whole;
+	flow->tgid = s->tgid;
+	flow->kind = SAMPLE_NET;
+	flow->class_id = key.class_id;
+	flow->peer_port = s->peer_port;
+	__builtin_memcpy(flow->peer, s->peer, 16);
+	bpf_ringbuf_submit(flow, BPF_RB_NO_WAKEUP);
 }
 
 static __always_inline void tcp_bytes(void *ctx, struct sock___cr *sk, __u64 tx, __u64 rx)

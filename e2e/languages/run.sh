@@ -11,8 +11,9 @@ rm -rf "$out"
 mkdir -p "$out"
 cc -O2 -pthread -o "$out/loads" e2e/workloads/loads.c -lm
 
-# What a user must set, and nothing more: see "Languages" in the README.
-java="-XX:+PreserveFramePointer"
+# What a user must set, and nothing more: see "Languages" in the README. Java
+# needs none of this, as java-21-bare shows; it makes inlined loops exact.
+java="-XX:+UnlockDiagnosticVMOptions -XX:+DebugNonSafepoints"
 node="--perf-basic-prof"
 
 : "${ONLY:=.}"
@@ -27,6 +28,9 @@ java-17      eclipse-temurin:17
 java-21      eclipse-temurin:21
 java-25      eclipse-temurin:25
 java-21-musl eclipse-temurin:21-alpine
+java-21-bare eclipse-temurin:21
+cpp-12       gcc:12
+rust         rust:1-slim-bookworm
 node-20      node:20-slim
 node-22      node:22-slim
 node-24      node:24-slim
@@ -68,9 +72,12 @@ start() { # name image; the program is built inside the image, then runs there
   case $name in
     go-1.24) build="go build -o /tmp/shop /src/shop.go" run="/tmp/shop $peer" ;;
     go-*) build="go build -ldflags='-s -w' -o /tmp/shop /src/shop.go" run="/tmp/shop $peer" ;;
+    java-21-bare) build="javac -d /tmp /src/Shop.java" run="java -cp /tmp Shop $peer" ;;
     java-*)
       env=(-e "JAVA_TOOL_OPTIONS=$java")
       build="javac -d /tmp /src/Shop.java" run="java -cp /tmp Shop $peer" ;;
+    cpp-*) build="g++ -O2 -fomit-frame-pointer -pthread -o /tmp/shop /src/shop.cpp" run="/tmp/shop $peer" ;;
+    rust*) build="rustc -O -C force-frame-pointers=no -o /tmp/shop /src/shop.rs" run="/tmp/shop $peer" ;;
     node-*) env=(-e "NODE_OPTIONS=$node") build=true run="node /src/shop.js $peer" ;;
     python-*) env=(-e PYTHONPERFSUPPORT=1) build=true run="python /src/shop.py $peer" ;;
     dotnet-*)
@@ -106,7 +113,7 @@ while mapfile -t batch < <(head -n 3 <<<"$programs"); [ -n "${batch[0]}" ]; do
     docker exec "$name" test -e /tmp/ready || { docker logs "$name"; exit 1; }
     echo "$name $(docker inspect -f '{{.Id}}' "$name")" >> "$out/containers"
   done
-  sleep 10 # let the compilers settle
+  sleep 25 # rarely called methods are compiled late
   sudo target/release/culprit report --prices "$out/prices.toml" --seconds 15 --out "$out/${names[0]}" >/dev/null
   for name in "${names[@]}"; do
     docker logs "$name" > "$out/$name.log" 2>&1

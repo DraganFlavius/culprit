@@ -3,10 +3,12 @@
 //! table for stack traces, so it survives `-ldflags="-s -w"` and `strip`.
 //! Looked up in the file by binary search; nothing is loaded into memory.
 
-use std::{fs::File, os::unix::fs::FileExt};
+use std::rc::Rc;
+
+use super::elf::Elf;
 
 pub struct GoTable {
-    file: File,
+    elf: Rc<Elf>,
     /// File offsets of the table's parts.
     names: u64,
     units: u64,
@@ -18,8 +20,6 @@ pub struct GoTable {
     text: u64,
     wide: bool,
     quantum: u64,
-    /// Loaded parts of the file: offset, linked address, size.
-    loads: Vec<(u64, u64, u64)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -29,54 +29,25 @@ pub struct GoFunction {
     pub location: Option<String>,
 }
 
+/// Where a function is described, and where it starts.
+struct Entry {
+    at: u64,
+    start: u64,
+}
+
 const MAX_NAME: usize = 512;
 
 impl GoTable {
-    /// None when this is not a 64-bit little-endian Go binary we understand.
-    pub fn open(file: File) -> Option<Self> {
-        let r = Reader(&file);
-        let mut head = [0u8; 64];
-        file.read_exact_at(&mut head, 0).ok()?;
-        if head[..6] != [0x7f, b'E', b'L', b'F', 2, 1] {
+    /// None when this is not a Go binary we understand.
+    pub fn open(elf: Rc<Elf>) -> Option<Self> {
+        let table = elf.section(&[".gopclntab", ".data.rel.ro.gopclntab"])?;
+        let table = table.offset;
+        let magic = elf.u32(table)?;
+        let quantum = u64::from(elf.u8(table + 6)?);
+        if elf.u8(table + 7)? != 8 {
             return None;
         }
-        let u16_at = |i: usize| u16::from_le_bytes([head[i], head[i + 1]]);
-        let sections = u64::from_le_bytes(head[40..48].try_into().ok()?);
-        let (size, count, strings) = (u16_at(58), u16_at(60), u16_at(62));
-        if size != 64 {
-            return None;
-        }
-        // (address, file offset) of section number i.
-        let section = |i: u16| -> Option<(u32, u64, u64)> {
-            let at = sections.checked_add(u64::from(i) * 64)?;
-            Some((r.u32(at)?, r.u64(at + 16)?, r.u64(at + 24)?))
-        };
-        let (_, _, names) = section(strings)?;
-        let (mut table, mut code, mut module) = (None, None, None);
-        for i in 0..count {
-            let (name, address, offset) = section(i)?;
-            match r.text(names + u64::from(name), 40)?.as_str() {
-                ".gopclntab" | ".data.rel.ro.gopclntab" => table = Some(offset),
-                ".text" => code = Some(address),
-                ".go.module" => module = Some(offset),
-                _ => {}
-            }
-        }
-        let table = table?;
-        let headers = u64::from_le_bytes(head[32..40].try_into().ok()?);
-        let mut loads = Vec::new();
-        for i in 0..u64::from(u16_at(56)) {
-            let at = headers.checked_add(i * u64::from(u16_at(54)))?;
-            if r.u32(at)? == 1 {
-                loads.push((r.u64(at + 8)?, r.u64(at + 16)?, r.u64(at + 32)?));
-            }
-        }
-        let magic = r.u32(table)?;
-        let quantum = u64::from(r.u8(table + 6)?);
-        if r.u8(table + 7)? != 8 {
-            return None;
-        }
-        let word = |i: u64| r.u64(table + 8 + i * 8);
+        let word = |i: u64| elf.u64(table + 8 + i * 8);
         // Go 1.16 introduced this layout; 1.18 made entries relative to the text.
         let (wide, start, first) = match magic {
             0xffff_fff1 | 0xffff_fff0 => (false, word(2)?, 3),
@@ -87,10 +58,11 @@ impl GoTable {
         // has it, after the table pointer, six slices and three more words.
         let text = match (wide, start) {
             (true, _) => 0,
-            (false, 0) => module
-                .and_then(|m| r.u64(m + 22 * 8))
+            (false, 0) => elf
+                .section(&[".go.module"])
+                .and_then(|m| elf.u64(m.offset + 22 * 8))
                 .filter(|t| *t != 0)
-                .or(code)?,
+                .or_else(|| Some(elf.section(&[".text"])?.address))?,
             (false, t) => t,
         };
         let part = |i: u64| Some(table + word(first + i)?);
@@ -106,27 +78,61 @@ impl GoTable {
             text,
             wide,
             quantum,
-            loads,
-            file,
+            elf,
         })
     }
 
     /// The function whose code sits at this offset of the file.
     pub fn find(&self, offset: u64) -> Option<GoFunction> {
-        let r = Reader(&self.file);
-        let (from, linked, _) = self
-            .loads
-            .iter()
-            .find(|(from, _, size)| (*from..from + size).contains(&offset))?;
-        let address = offset - from + linked;
-        let pc = address.checked_sub(self.text)?;
+        let elf = &self.elf;
+        let (f, pc) = self.entry(offset)?;
+        let name = elf.text(self.names + u64::from(self.field(&f, 0)?), MAX_NAME)?;
+        let location = || {
+            let (files, lines) = (self.field(&f, 4)?, self.field(&f, 5)?);
+            let unit = u64::from(self.field(&f, 7)?);
+            // Code inlined from another file says little about this function:
+            // fall back to where the function itself begins.
+            let own = self.value(files, f.start, f.start)?;
+            let at = if self.value(files, f.start, pc)? == own {
+                pc
+            } else {
+                f.start
+            };
+            let line = self.value(lines, f.start, at)?;
+            let file = elf.u32(self.units + (unit + u64::try_from(own).ok()?) * 4)?;
+            let path = elf.text(self.files.checked_add(u64::from(file))?, MAX_NAME)?;
+            let short = path.rsplit('/').next()?;
+            (!short.is_empty()).then(|| format!("{short}:{line}"))
+        };
+        Some(GoFunction {
+            location: location(),
+            name,
+        })
+    }
+
+    /// How far the stack pointer has moved since this function was entered. Exact
+    /// at every instruction, also in assembly: the garbage collector needs it.
+    pub fn frame(&self, offset: u64) -> Option<u64> {
+        let (f, pc) = self.entry(offset)?;
+        let moved = self.value(self.field(&f, 3)?, f.start, pc)?;
+        u64::try_from(moved).ok()
+    }
+
+    /// name, args, deferreturn, stack, files, lines, data, unit
+    fn field(&self, f: &Entry, i: u64) -> Option<u32> {
+        self.elf.u32(f.at + i * 4)
+    }
+
+    fn entry(&self, offset: u64) -> Option<(Entry, u64)> {
+        let elf = &self.elf;
+        let pc = elf.address(offset)?.checked_sub(self.text)?;
         let entry = |i: u64| -> Option<(u64, u64)> {
             if self.wide {
                 let at = self.functions + i * 16;
-                Some((r.u64(at)?, r.u64(at + 8)?))
+                Some((elf.u64(at)?, elf.u64(at + 8)?))
             } else {
                 let at = self.functions + i * 8;
-                Some((u64::from(r.u32(at)?), u64::from(r.u32(at + 4)?)))
+                Some((u64::from(elf.u32(at)?), u64::from(elf.u32(at + 4)?)))
             }
         };
         // One extra entry marks the end of the last function.
@@ -143,30 +149,8 @@ impl GoTable {
             }
         }
         let (start, offset) = entry(low)?;
-        let f = self.functions + offset + if self.wide { 8 } else { 4 };
-        let name = r.text(self.names + u64::from(r.u32(f)?), MAX_NAME)?;
-        // f: name, args, deferreturn, pcsp, pcfile, pcln, npcdata, unit
-        let field = |i: u64| r.u32(f + i * 4);
-        let location = || {
-            let (files, lines, unit) = (field(4)?, field(5)?, u64::from(field(7)?));
-            // Code inlined from another file says little about this function:
-            // fall back to where the function itself begins.
-            let own = self.value(files, start, start)?;
-            let at = if self.value(files, start, pc)? == own {
-                pc
-            } else {
-                start
-            };
-            let line = self.value(lines, start, at)?;
-            let file = r.u32(self.units + (unit + u64::try_from(own).ok()?) * 4)?;
-            let path = r.text(self.files.checked_add(u64::from(file))?, MAX_NAME)?;
-            let short = path.rsplit('/').next()?;
-            (!short.is_empty()).then(|| format!("{short}:{line}"))
-        };
-        Some(GoFunction {
-            location: location(),
-            name,
-        })
+        let at = self.functions + offset + if self.wide { 8 } else { 4 };
+        Some((Entry { at, start }, pc))
     }
 
     /// Runs one of the table's delta-encoded programs up to `pc`.
@@ -179,7 +163,7 @@ impl GoTable {
         let (mut have, mut used) = (0, 0);
         let mut byte = || -> Option<u8> {
             if used == have {
-                have = self.file.read_at(&mut buffer, at).ok()?;
+                have = self.elf.read(at, &mut buffer);
                 at += have as u64;
                 used = 0;
             }
@@ -213,31 +197,6 @@ impl GoTable {
     }
 }
 
-struct Reader<'a>(&'a File);
-
-impl Reader<'_> {
-    fn bytes<const N: usize>(&self, at: u64) -> Option<[u8; N]> {
-        let mut b = [0; N];
-        self.0.read_exact_at(&mut b, at).ok()?;
-        Some(b)
-    }
-    fn u8(&self, at: u64) -> Option<u8> {
-        self.bytes::<1>(at).map(|b| b[0])
-    }
-    fn u32(&self, at: u64) -> Option<u32> {
-        self.bytes(at).map(u32::from_le_bytes)
-    }
-    fn u64(&self, at: u64) -> Option<u64> {
-        self.bytes(at).map(u64::from_le_bytes)
-    }
-    fn text(&self, at: u64, max: usize) -> Option<String> {
-        let mut b = vec![0; max];
-        let n = self.0.read_at(&mut b, at).ok()?;
-        let end = b[..n].iter().position(|c| *c == 0)?;
-        Some(String::from_utf8_lossy(&b[..end]).into_owned())
-    }
-}
-
 /// Packages that ship with Go: they never own a cost, their caller does.
 pub fn is_standard(name: &str) -> bool {
     const STANDARD: &str = " archive bufio bytes cmp compress container context crypto database \
@@ -252,6 +211,8 @@ pub fn is_standard(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+
     use super::*;
 
     /// Checks every function of real binaries against Go's own tools. Lines of
@@ -269,15 +230,11 @@ mod tests {
                 panic!("{line}");
             };
             let t = tables.entry(binary.to_string()).or_insert_with(|| {
-                GoTable::open(File::open(binary).unwrap()).expect("a Go binary")
+                GoTable::open(Rc::new(Elf::open(File::open(binary).unwrap()).unwrap()))
+                    .expect("a Go binary")
             });
             let address = u64::from_str_radix(address, 16).unwrap();
-            let (from, linked, _) = t
-                .loads
-                .iter()
-                .find(|(_, linked, size)| (*linked..linked + size).contains(&address))
-                .unwrap();
-            let got = t.find(address - linked + from);
+            let got = t.find(t.elf.offset(address).unwrap());
             let file = |l: &str| l.rsplit_once(':').unwrap().0.to_string();
             let short = |l: &str| l.rsplit('/').next().unwrap().to_string();
             let place = short(if file(here) == file(entry) {

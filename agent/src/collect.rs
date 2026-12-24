@@ -13,6 +13,7 @@ use std::{
 };
 
 use anyhow::Result;
+use culprit_abi as abi;
 
 use crate::{
     cgroup_path::parse_cgroup_path,
@@ -20,7 +21,7 @@ use crate::{
     k8s::Cluster,
     net::address,
     probes::{cgroup_root, Probes, SignalKind},
-    symbols::{Function, Symbols},
+    symbols::{Function, Registers, Snapshot, Symbols},
 };
 
 /// `weight` compensates for skipped samples; `seen` is what the error depends on.
@@ -31,9 +32,9 @@ pub struct Hits {
 }
 
 impl Hits {
-    fn add(&mut self, seen: u64, one_in: u32) {
-        self.seen += seen;
-        self.weight += seen * u64::from(one_in);
+    fn add(&mut self, weight: u64) {
+        self.seen += 1;
+        self.weight += weight;
     }
 }
 
@@ -133,8 +134,9 @@ impl Collector {
         })
     }
 
-    /// Rare events. Called often, so short-lived processes are still identifiable.
-    pub fn on_signals(&mut self, probes: &mut Probes) {
+    /// Takes in events and samples. Called often, so short-lived processes are
+    /// still there to be identified.
+    pub fn poll(&mut self, probes: &mut Probes) {
         for s in probes.poll_signals() {
             if s.tgid == std::process::id() {
                 continue;
@@ -166,54 +168,89 @@ impl Collector {
                 SignalKind::BpfLoad => self.evidence(s.tgid, s.cgroup).bpf_loads += 1,
             }
         }
+        let mut deeper = HashMap::new();
+        probes.poll_samples(|head, calls, stack| {
+            if let Some(at) = self.sample(head, calls, stack) {
+                deeper.insert(head.tgid, at);
+            }
+        });
+        for (tgid, at) in deeper {
+            probes.look_deeper(tgid, at);
+        }
+    }
+
+    /// Returns where another piece of the stack would have led to the owner.
+    fn sample(&mut self, s: &abi::SampleHead, calls: &[u64], stack: [&[u8]; 2]) -> Option<u32> {
+        let mut deeper = None;
+        let from = s.sp.wrapping_sub(abi::SAMPLE_BELOW.into());
+        let f = if calls.is_empty() && stack[0].is_empty() {
+            Function::group("kernel")
+        } else if s.tgid == std::process::id() {
+            Function::group("culprit") // no report shows what we do
+        } else {
+            let exe = self.evidence(s.tgid, s.cgroup).exe.clone();
+            let thread = s.thread.split(|c| *c == 0).next();
+            let seen = Snapshot {
+                registers: Registers {
+                    ip: s.ip,
+                    sp: s.sp,
+                    fp: s.fp,
+                    lr: s.lr,
+                },
+                stack: [
+                    (from, stack[0]),
+                    (from.wrapping_add(s.more_at.into()), stack[1]),
+                ],
+                chain: calls,
+                thread: thread
+                    .and_then(|t| std::str::from_utf8(t).ok())
+                    .unwrap_or(""),
+                ..Default::default()
+            };
+            let owner = self.symbols.owner(s.tgid, &exe, &seen);
+            deeper = owner.missed.and_then(|at| {
+                let at = u32::try_from(at.checked_sub(from)?).ok()?;
+                // Right behind the first piece if that covers it, so that several
+                // paths through one process agree; else from its page on.
+                let near = abi::SAMPLE_STACK + abi::SAMPLE_MORE - 1024;
+                let at = if at < near {
+                    abi::SAMPLE_STACK
+                } else {
+                    at & !4095
+                };
+                (at != s.more_at).then_some(at)
+            });
+            owner.function
+        };
+        let w = self.window.entry(s.cgroup).or_default();
+        if s.kind == abi::SAMPLE_CPU {
+            w.samples += s.weight;
+            let p = w.processes.entry(s.tgid).or_default();
+            p.samples += s.weight;
+            p.functions.entry(f).or_default().add(s.weight);
+            return deeper;
+        }
+        let peer = match s.peer_port {
+            0 => address(&s.peer).to_string(),
+            p => std::net::SocketAddr::new(address(&s.peer), p).to_string(),
+        };
+        let h = w.traffic_by_function.entry((s.class_id, f)).or_default();
+        h.add(s.weight);
+        *w.traffic_by_peer.entry((s.class_id, peer)).or_default() += s.weight;
+        deeper
     }
 
     /// Takes one closed epoch out of the kernel.
     pub fn flush(&mut self, probes: &mut Probes, cfg: &Config) -> Result<()> {
-        self.on_signals(probes);
+        self.poll(probes);
         self.symbols.new_round();
-        // Both are constant within an epoch.
-        let one_in = probes.knobs().cpu_one_in;
-        let stack_every = u64::from(probes.knobs().stack_every.max(1));
         let d = probes.drain()?;
-        let empty = Vec::new();
 
-        for (key, n) in &d.cpu {
-            let exe = self.evidence(key.tgid, key.cgroup).exe.clone();
-            let f = if key.ustack < 0 {
-                Function::group("kernel")
-            } else {
-                let stack = d.stacks.get(&key.ustack).unwrap_or(&empty);
-                self.symbols.owner(key.tgid, &exe, stack)
-            };
-            let w = self.window.entry(key.cgroup).or_default();
-            w.samples += n * u64::from(one_in);
-            let p = w.processes.entry(key.tgid).or_default();
-            p.samples += n * u64::from(one_in);
-            p.functions.entry(f).or_default().add(*n, one_in);
-        }
         for (key, v) in &d.net {
             let w = self.window.entry(key.cgroup).or_default();
             let t = w.traffic.entry(key.class_id).or_default();
             t.0 += v.tx;
             t.1 += v.rx;
-        }
-        for (key, bytes) in &d.flows {
-            let exe = self.evidence(key.tgid, key.cgroup).exe.clone();
-            let mut stack = d.stacks.get(&key.ustack).unwrap_or(&empty).clone();
-            if key.caller != 0 && self.symbols.is_app(key.tgid, &exe, key.caller) {
-                stack.insert(1.min(stack.len()), key.caller);
-            }
-            let f = self.symbols.owner(key.tgid, &exe, &stack);
-            let peer = match key.peer_port {
-                0 => address(&key.peer).to_string(),
-                p => std::net::SocketAddr::new(address(&key.peer), p).to_string(),
-            };
-            let w = self.window.entry(key.cgroup).or_default();
-            let h = w.traffic_by_function.entry((key.class_id, f)).or_default();
-            h.weight += bytes;
-            h.seen += bytes.div_ceil(stack_every);
-            *w.traffic_by_peer.entry((key.class_id, peer)).or_default() += bytes;
         }
         let loopback = cfg.class_id(LOOPBACK);
         for (key, n) in &d.conns {

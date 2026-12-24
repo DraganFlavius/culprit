@@ -8,16 +8,20 @@
 //! | Java | the JVM's method tables, read from its memory |
 //! | Node, Python 3.12+ | the perf map the runtime writes when asked to |
 
+mod cfi;
+mod elf;
 mod go;
 mod jvm;
 mod perfmap;
 mod process;
+mod walk;
 
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
     fs::File,
     os::unix::fs::MetadataExt,
-    rc::{Rc, Weak},
+    rc::Rc,
 };
 
 use blazesym::{
@@ -28,10 +32,14 @@ use blazesym::{
     Pid,
 };
 
+use cfi::Cfi;
+use elf::Elf;
 use go::GoTable;
-use jvm::{JavaCode, Jvm};
+use jvm::{JavaCode, JavaFrame, JavaMethod, Jvm};
 use perfmap::PerfMap;
-use process::{Mappings, Memory};
+use process::{Mappings, Memory, Region};
+use walk::Interpreted;
+pub use walk::{Registers, Snapshot};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Function {
@@ -47,6 +55,15 @@ impl Function {
             location: None,
         }
     }
+}
+
+/// Who pays for a sample.
+#[derive(Debug)]
+pub struct Owner {
+    pub function: Function,
+    /// No application code was found, but this address of the stack, which was not
+    /// copied, leads on.
+    pub missed: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,90 +104,135 @@ impl Frame {
 
 /// What we know about one process.
 struct Target {
+    tgid: u32,
+    /// The path of its program, as the process sees it.
+    exe: String,
     /// Code from files stays where it is: resolved once.
     fixed: HashMap<u64, Frame>,
     /// Generated code moves and dies: resolved again in every round. One address
     /// can stand for several methods, inlined into each other.
     moving: HashMap<u64, Vec<Frame>>,
+    interpreted: HashMap<Interpreted, Option<Frame>>,
+    java_frames: HashMap<u64, Option<JavaFrame>>,
+    /// How far Go code has moved the stack pointer, by address.
+    moved: HashMap<u64, Option<u64>>,
     mappings: Option<Mappings>,
-    go: Option<Rc<GoTable>>,
+    /// By start of their mapping.
+    binaries: HashMap<u64, Option<Rc<Binary>>>,
     memory: Memory,
     jvm: Option<Jvm>,
     attempts: u8,
     map: Option<PerfMap>,
-    /// The run-time sources above are up to date for this round.
+    /// The run-time sources above have been read in this round, and how often
+    /// they may still be read again for something newer.
     current: bool,
+    again: u8,
 }
 
-impl Target {
-    fn frames(&self, ip: u64) -> impl Iterator<Item = &Frame> {
-        let moving = self.moving.get(&ip).into_iter().flatten();
-        self.fixed.get(&ip).into_iter().chain(moving)
-    }
+/// A frame of a walked stack.
+#[derive(Clone, Copy, Debug)]
+enum Place {
+    /// An address inside the call, not the one it returns to.
+    Code(u64),
+    Interpreted(Interpreted),
 }
+
+/// What one file tells about its code.
+struct Binary {
+    go: Option<GoTable>,
+    cfi: Option<RefCell<Cfi>>,
+}
+
+/// Device, inode and time of change.
+type Identity = (u64, u64, i64);
 
 pub struct Symbols {
     native: Symbolizer,
     targets: HashMap<u32, Target>,
-    tables: Tables,
+    /// One per file, however many processes use it, and when it was last needed.
+    binaries: HashMap<Identity, (Rc<Binary>, u32)>,
+    vdso: Option<RefCell<Cfi>>,
+    round: u32,
     /// Whether a JVM's memory may be read.
     java: bool,
 }
 
-/// One table per binary, however many processes run it; None for binaries that
-/// are not written in Go. By device, inode and time of change.
-type Tables = HashMap<(u64, u64, i64), Option<Weak<GoTable>>>;
-
-/// More distinct addresses than this in one process, or binaries on this node:
-/// start over.
+/// More distinct addresses than this in one process: start over.
 const MAX_FIXED: usize = 50_000;
-const MAX_TABLES: usize = 4096;
 /// A JVM that cannot be read after this many rounds never will be.
 const MAX_ATTEMPTS: u8 = 10;
+const MAX_FRAMES: usize = 64;
+/// Files stay open this many rounds after their last use. Longer would keep the
+/// disk space of a deleted container occupied.
+const KEEP_OPEN: u32 = 2;
+/// How often per round we look for code that is newer than what we have read.
+const LOOK_AGAIN: u8 = 4;
 
 impl Symbols {
     pub fn new(java: bool) -> Self {
         Self {
             native: Symbolizer::builder().enable_inlined_fns(true).build(),
             targets: HashMap::new(),
-            tables: HashMap::new(),
+            binaries: HashMap::new(),
+            vdso: vdso().map(RefCell::new),
+            round: 0,
             java,
         }
     }
 
-    /// Call once per batch of samples: what processes look like may have changed.
+    /// Call every few seconds: what processes look like may have changed.
     pub fn new_round(&mut self) {
+        self.round = self.round.wrapping_add(1);
         for t in self.targets.values_mut() {
             t.moving.clear();
+            t.interpreted.clear();
+            t.java_frames.clear();
             t.mappings = None;
             t.memory.forget();
             t.current = false;
+            t.again = LOOK_AGAIN;
         }
+        let round = self.round;
+        self.binaries.retain(|_, (b, used)| {
+            Rc::strong_count(b) > 1 || round.wrapping_sub(*used) <= KEEP_OPEN
+        });
     }
 
-    /// The function that owns this stack, innermost address first.
-    pub fn owner(&mut self, tgid: u32, exe: &str, stack: &[u64]) -> Function {
-        let stack: Vec<u64> = stack
+    /// The function that owns what a thread was doing.
+    pub fn owner(&mut self, tgid: u32, exe: &str, seen: &Snapshot) -> Owner {
+        let mut t = self
+            .targets
+            .remove(&tgid)
+            .filter(|t| t.exe == exe)
+            .unwrap_or_else(|| Target::new(tgid, exe));
+        let (places, missed) = self.walk(&mut t, seen);
+        let code: Vec<u64> = places
             .iter()
-            .enumerate()
-            // All but the first are return addresses: the call is just before.
-            .map(|(i, ip)| if i == 0 { *ip } else { ip.saturating_sub(1) })
+            .filter_map(|p| match p {
+                Place::Code(at) => Some(*at),
+                Place::Interpreted(_) => None,
+            })
             .collect();
-        self.resolve(tgid, exe, &stack);
-        let Some(t) = self.targets.get(&tgid) else {
-            return Function::group("unresolved");
+        self.resolve(&mut t, &code);
+        let mut frames: Vec<&Frame> = Vec::with_capacity(places.len());
+        for p in &places {
+            match p {
+                Place::Code(at) => {
+                    frames.extend(t.fixed.get(at));
+                    frames.extend(t.moving.get(at).into_iter().flatten());
+                }
+                Place::Interpreted(i) => {
+                    frames.extend(t.interpreted.get(i).and_then(Option::as_ref));
+                }
+            }
+        }
+        let background = background(&frames, seen.thread).is_some();
+        let owner = Owner {
+            function: owner(&frames, seen.thread),
+            missed: missed.filter(|_| !background && !frames.iter().any(|f| f.app)),
         };
-        let frames: Vec<&Frame> = stack.iter().flat_map(|ip| t.frames(*ip)).collect();
-        owner(&frames)
-    }
-
-    /// True when this return address belongs to the application's own code.
-    pub fn is_app(&mut self, tgid: u32, exe: &str, ip: u64) -> bool {
-        let ip = ip.saturating_sub(1);
-        self.resolve(tgid, exe, &[ip]);
-        self.targets
-            .get(&tgid)
-            .is_some_and(|t| t.frames(ip).any(|f| f.app))
+        self.targets.insert(tgid, t);
+        owner
     }
 
     pub fn forget(&mut self, tgid: u32) {
@@ -179,103 +241,210 @@ impl Symbols {
 
     pub fn retain(&mut self, alive: impl Fn(u32) -> bool) {
         self.targets.retain(|t, _| alive(*t));
-        if self.tables.len() > MAX_TABLES {
-            self.tables = HashMap::new();
+    }
+
+    /// Every frame we can find, innermost first, and the address on the stack that
+    /// would have led further.
+    fn walk(&mut self, t: &mut Target, seen: &Snapshot) -> (Vec<Place>, Option<u64>) {
+        let mut places = Vec::with_capacity(16);
+        let mut r = seen.registers;
+        let mut missed = None;
+        for depth in 0..MAX_FRAMES {
+            let innermost = depth == 0;
+            let at = if innermost { r.ip } else { r.ip - 1 };
+            let Some(region) = t.region(at) else {
+                break; // the stack was followed too far
+            };
+            places.push(Place::Code(at));
+            seen.missed.set(None);
+            let next = if t.is_generated(&region) {
+                self.step_generated(t, seen, r, at, innermost, &mut places)
+            } else {
+                self.step_binary(t, seen, r, at, innermost, &region)
+            };
+            match next {
+                // A caller's frame is always further up.
+                Some(n) if n.ip != 0 && n.sp >= r.sp && n != r => r = n,
+                Some(_) => break,
+                None => {
+                    missed = seen.missed.get();
+                    break;
+                }
+            }
+        }
+        // The kernel's own walk sees further, but not every function.
+        let rest = seen.chain.iter().skip(1).map(|ip| ip.saturating_sub(1));
+        let known = places.len();
+        for at in rest {
+            let again = |p: &Place| matches!(p, Place::Code(a) if *a == at);
+            if !places[..known].iter().any(again) {
+                places.push(Place::Code(at));
+            }
+        }
+        (places, missed)
+    }
+
+    fn step_generated(
+        &mut self,
+        t: &mut Target,
+        seen: &Snapshot,
+        r: Registers,
+        at: u64,
+        innermost: bool,
+        places: &mut Vec<Place>,
+    ) -> Option<Registers> {
+        t.read_runtime(self.java);
+        match t.java_frame(at) {
+            Some(JavaFrame::Sized(n)) => {
+                let next = seen.sized(r, n);
+                if !innermost || next.is_some_and(|n| t.is_return(n.ip)) {
+                    return next;
+                }
+                // Stopped on its last instructions, with the frame half gone.
+                let popped = Registers { sp: r.sp + 8, ..r };
+                [r, popped]
+                    .into_iter()
+                    .filter_map(|r| seen.frameless(r))
+                    .find(|n| t.is_return(n.ip))
+            }
+            Some(JavaFrame::Unfinished) if innermost => seen.frameless(r),
+            Some(JavaFrame::Interpreter) => {
+                let (next, what) = seen.interpreted(r)?;
+                places.push(Place::Interpreted(what));
+                if !t.interpreted.contains_key(&what) {
+                    let method = t.java(|j, m| j.interpreted(m, &what));
+                    t.interpreted.insert(what, method.map(java_frame));
+                }
+                Some(next)
+            }
+            // Hand-written: hashes and copies use every register there is.
+            Some(JavaFrame::Pointed | JavaFrame::Unfinished) => seen
+                .pointed(r)
+                .filter(|n| t.is_return(n.ip) && t.follows_a_call(n.ip))
+                .or_else(|| {
+                    t.guess(seen, r, |t, ip| {
+                        matches!(t.java_frame(ip), Some(JavaFrame::Sized(_)))
+                    })
+                }),
+            // Every other runtime we know keeps frame pointers in what it compiles.
+            None => seen.pointed(r),
         }
     }
 
-    fn resolve(&mut self, tgid: u32, exe: &str, stack: &[u64]) {
-        let t = match self.targets.get_mut(&tgid) {
-            Some(t) => t,
-            None => {
-                let go = go_table(&mut self.tables, tgid);
-                self.targets.entry(tgid).or_insert(Target {
-                    fixed: HashMap::new(),
-                    moving: HashMap::new(),
-                    mappings: None,
-                    go,
-                    memory: Memory::new(tgid),
-                    jvm: None,
-                    attempts: 0,
-                    map: None,
-                    current: false,
-                })
+    fn step_binary(
+        &mut self,
+        t: &mut Target,
+        seen: &Snapshot,
+        r: Registers,
+        at: u64,
+        innermost: bool,
+        region: &Region,
+    ) -> Option<Registers> {
+        let offset = at - region.start + region.offset;
+        let rule = if &*region.path == process::VDSO {
+            self.vdso.as_ref().and_then(|c| c.borrow_mut().rule(offset))
+        } else {
+            let binary = self.binary(t, region)?;
+            if let Some(go) = &binary.go {
+                let moved = *t.moved.entry(at).or_insert_with(|| go.frame(offset));
+                if let Some(moved) = moved {
+                    return seen.go(r, moved, innermost);
+                }
             }
+            binary
+                .cfi
+                .as_ref()
+                .and_then(|c| c.borrow_mut().rule(offset))
         };
-        let missing: HashSet<u64> = stack
+        match rule {
+            Some(rule) => seen.native(r, rule, innermost),
+            None => seen
+                .pointed(r)
+                .filter(|n| t.is_return(n.ip))
+                .or_else(|| t.guess(seen, r, |_, _| true)),
+        }
+    }
+
+    fn binary(&mut self, t: &mut Target, region: &Region) -> Option<Rc<Binary>> {
+        if let Some(b) = t.binaries.get(&region.start) {
+            return b.clone();
+        }
+        let own = *region.path == *t.exe;
+        let mut open = || {
+            let pid = t.tgid;
+            let exact = if own {
+                format!("/proc/{pid}/exe")
+            } else {
+                format!("/proc/{pid}/map_files/{:x}-{:x}", region.start, region.end)
+            };
+            let file = File::open(exact)
+                .ok()
+                .or_else(|| process::open_inside(pid, &region.path))?;
+            let meta = file.metadata().ok()?;
+            let identity = (meta.dev(), meta.ino(), meta.ctime());
+            let known = self.binaries.entry(identity);
+            let (binary, used) = known.or_insert_with(|| {
+                let elf = Elf::open(file).map(Rc::new);
+                let binary = Binary {
+                    go: elf.clone().filter(|_| own).and_then(GoTable::open),
+                    cfi: elf.and_then(Cfi::open).map(RefCell::new),
+                };
+                (Rc::new(binary), 0)
+            });
+            *used = self.round;
+            Some(binary.clone())
+        };
+        let binary = open();
+        t.binaries.insert(region.start, binary.clone());
+        binary
+    }
+
+    /// Names all these addresses, as far as anything names them.
+    fn resolve(&mut self, t: &mut Target, code: &[u64]) {
+        let missing: HashSet<u64> = code
             .iter()
             .copied()
-            .filter(|ip| !t.fixed.contains_key(ip) && !t.moving.contains_key(ip))
+            .filter(|at| !t.fixed.contains_key(at) && !t.moving.contains_key(at))
             .collect();
-        if missing.is_empty() {
-            return;
-        }
         if t.fixed.len() > MAX_FIXED {
             t.fixed = HashMap::new();
+            t.moved = HashMap::new();
         }
-        if t.mappings.is_none() {
-            t.mappings = Mappings::read(tgid);
-        }
-        let Some(mappings) = &t.mappings else {
-            return; // process already gone
-        };
         let mut native = Vec::new();
-        for ip in missing {
-            let Some(region) = mappings.find(ip) else {
-                continue; // not code: the stack was followed too far
+        for at in missing {
+            let Some(region) = t.region(at) else {
+                continue; // not code
             };
-            // A program can itself live in memory only.
-            let own = region.path == exe;
-            if !own && region.is_generated() {
-                if !t.current {
-                    t.current = true;
-                    match mappings.jvm {
-                        Some(base) if self.java && t.jvm.is_none() && t.attempts < MAX_ATTEMPTS => {
-                            t.attempts += 1;
-                            match Jvm::open(&mut t.memory, base) {
-                                Ok(jvm) => t.jvm = Some(jvm),
-                                Err(e) if t.attempts == MAX_ATTEMPTS => {
-                                    eprintln!("no Java names for process {tgid}: {e:#}");
-                                }
-                                Err(_) => {} // it may still be starting
-                            }
-                        }
-                        _ => {}
-                    }
-                    if !t.map.as_mut().is_some_and(PerfMap::refresh) {
-                        t.map = PerfMap::open(tgid);
-                        if let Some(m) = &mut t.map {
-                            m.refresh();
-                        }
-                    }
-                }
-                let java = t.jvm.as_ref().and_then(|j| j.find(&mut t.memory, ip));
-                let frames = java
+            if t.is_generated(&region) {
+                t.read_runtime(self.java);
+                let frames = t
+                    .java(|j, m| j.find(m, at))
                     .map(java_frames)
-                    .or_else(|| Some(vec![t.map.as_ref()?.find(ip)?]))
+                    .or_else(|| Some(vec![t.mapped(at)?]))
                     .unwrap_or_else(|| vec![Frame::unnamed("generated code", Origin::Generated)]);
-                t.moving.insert(ip, frames);
+                t.moving.insert(at, frames);
                 continue;
             }
-            if region.path == process::VDSO {
-                t.fixed.insert(ip, Frame::unnamed("vdso", Origin::Library));
+            let file = file_name(&region.path);
+            if &*region.path == process::VDSO {
+                t.fixed.insert(at, Frame::unnamed("vdso", Origin::Library));
                 continue;
             }
-            let go = t.go.as_ref().filter(|_| own);
-            match go.and_then(|g| g.find(ip - region.start + region.offset)) {
+            let own = *region.path == *t.exe;
+            let go = self.binary(t, &region).filter(|_| own);
+            let offset = at - region.start + region.offset;
+            match go.and_then(|b| b.go.as_ref()?.find(offset)) {
                 Some(f) => {
-                    t.fixed.insert(
-                        ip,
-                        Frame {
-                            app: !go::is_standard(&f.name),
-                            name: f.name,
-                            location: f.location,
-                            file: file_name(&region.path),
-                            origin: Origin::Go,
-                        },
-                    );
+                    let frame = Frame {
+                        app: !go::is_standard(&f.name),
+                        name: f.name,
+                        location: f.location,
+                        file,
+                        origin: Origin::Go,
+                    };
+                    t.fixed.insert(at, frame);
                 }
-                None => native.push((ip, own, file_name(&region.path))),
+                None => native.push((at, own, file)),
             }
         }
         if native.is_empty() {
@@ -285,7 +454,7 @@ impl Symbols {
         // call, so then every file stands on its own.
         let name = |some: &[(u64, bool, String)]| {
             let addresses: Vec<u64> = some.iter().map(|n| n.0).collect();
-            names(&self.native, tgid, &addresses)
+            names(&self.native, t.tgid, &addresses)
         };
         let found = match name(&native) {
             Some(names) => native.into_iter().zip(names).collect(),
@@ -300,9 +469,9 @@ impl Symbols {
                 found
             }
         };
-        for ((ip, own, file), (name, location)) in found {
+        for ((at, own, file), (name, location)) in found {
             t.fixed.insert(
-                ip,
+                at,
                 Frame {
                     app: own && !name.is_empty() && !is_runtime(&name),
                     name,
@@ -317,6 +486,175 @@ impl Symbols {
             );
         }
     }
+}
+
+impl Target {
+    fn new(tgid: u32, exe: &str) -> Self {
+        Self {
+            tgid,
+            exe: exe.into(),
+            fixed: HashMap::new(),
+            moving: HashMap::new(),
+            interpreted: HashMap::new(),
+            java_frames: HashMap::new(),
+            moved: HashMap::new(),
+            mappings: None,
+            binaries: HashMap::new(),
+            memory: Memory::new(tgid),
+            jvm: None,
+            attempts: 0,
+            map: None,
+            current: false,
+            again: LOOK_AGAIN,
+        }
+    }
+
+    /// Something was not where we looked: allows for one look at newer data.
+    fn look_again(&mut self) -> bool {
+        self.again = self.again.saturating_sub(1);
+        self.again > 0
+    }
+
+    fn region(&mut self, at: u64) -> Option<Region> {
+        if self.mappings.is_none() {
+            self.mappings = Mappings::read(self.tgid);
+        }
+        if let Some(r) = self.mappings.as_ref()?.find(at) {
+            return Some(r.clone());
+        }
+        None
+    }
+
+    /// A program can itself live in memory only; that is not generated code.
+    fn is_generated(&self, region: &Region) -> bool {
+        region.is_generated() && *region.path != *self.exe
+    }
+
+    /// Whether execution can return to this address.
+    fn is_return(&mut self, ip: u64) -> bool {
+        ip > 1 && self.region(ip - 1).is_some()
+    }
+
+    /// Gets ready to name what a runtime compiled.
+    fn read_runtime(&mut self, java: bool) {
+        if self.current {
+            return;
+        }
+        self.current = true;
+        let base = self.mappings.as_ref().and_then(|m| m.jvm);
+        if let Some(base) = base.filter(|_| java && self.jvm.is_none()) {
+            if self.attempts < MAX_ATTEMPTS {
+                self.attempts += 1;
+                match Jvm::open(&mut self.memory, base) {
+                    Ok(jvm) => self.jvm = Some(jvm),
+                    Err(e) if self.attempts == MAX_ATTEMPTS => {
+                        eprintln!("no Java names for process {}: {e:#}", self.tgid);
+                    }
+                    Err(_) => {} // it may still be starting
+                }
+            }
+        }
+        if !self.map.as_mut().is_some_and(PerfMap::refresh) {
+            self.map = PerfMap::open(self.tgid);
+            if let Some(m) = &mut self.map {
+                m.refresh();
+            }
+        }
+    }
+
+    /// Asks the JVM's tables, a second time if they may have changed since.
+    fn java<T>(&mut self, ask: impl Fn(&Jvm, &mut Memory) -> Option<T>) -> Option<T> {
+        let jvm = self.jvm.as_ref()?;
+        if let Some(found) = ask(jvm, &mut self.memory) {
+            return Some(found);
+        }
+        if !self.look_again() {
+            return None;
+        }
+        self.memory.forget();
+        ask(self.jvm.as_ref()?, &mut self.memory)
+    }
+
+    fn java_frame(&mut self, at: u64) -> Option<JavaFrame> {
+        if let Some(known) = self.java_frames.get(&at) {
+            return *known;
+        }
+        let frame = self.java(|j, m| j.frame(m, at));
+        self.java_frames.insert(at, frame);
+        frame
+    }
+
+    fn mapped(&mut self, at: u64) -> Option<Frame> {
+        if let Some(f) = self.map.as_ref()?.find(at) {
+            return Some(f);
+        }
+        if !self.look_again() || !self.map.as_mut()?.refresh() {
+            return None;
+        }
+        self.map.as_ref()?.find(at)
+    }
+
+    /// For code that nothing describes, such as Alpine's C library: the nearest
+    /// word on the stack that follows a call instruction.
+    fn guess(
+        &mut self,
+        seen: &Snapshot,
+        r: Registers,
+        fits: impl Fn(&mut Self, u64) -> bool,
+    ) -> Option<Registers> {
+        let (from, bytes) = seen.stack[0];
+        let words = bytes.len() as u64 / 8;
+        let first = r.sp.checked_sub(from)?.div_ceil(8);
+        for i in first..words {
+            let slot = from.checked_add(i * 8)?;
+            let ip = seen.word(slot)?;
+            if !self.is_return(ip) || !self.follows_a_call(ip) || !fits(self, ip - 1) {
+                continue;
+            }
+            // The caller's frame pointer was saved on the way, or never touched.
+            let saved = (first..i).rev().find_map(|j| {
+                let fp = seen.word(from + j * 8)?;
+                let next = seen.word(fp.checked_add(8)?)?;
+                self.is_return(next).then_some(fp)
+            });
+            return Some(Registers {
+                ip,
+                sp: slot + 8,
+                fp: saved.unwrap_or(r.fp),
+                lr: 0,
+            });
+        }
+        None
+    }
+
+    fn follows_a_call(&mut self, ip: u64) -> bool {
+        let mut b = [0u8; 8];
+        if self.memory.read(ip.saturating_sub(8), &mut b).is_none() {
+            return false;
+        }
+        if cfg!(target_arch = "aarch64") {
+            let i = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+            return i & 0xfc00_0000 == 0x9400_0000 || i & 0xffff_fc1f == 0xd63f_0000;
+        }
+        // call rel32, or call through a register or memory: ff /2, 2 to 7 bytes.
+        b[3] == 0xe8 || (2..=7).any(|n| b[8 - n] == 0xff && b[9 - n] >> 3 & 7 == 2)
+    }
+}
+
+/// The kernel's code in every process is the same as in ours.
+fn vdso() -> Option<Cfi> {
+    // SAFETY: only asks the C library for a number.
+    let base = unsafe { libc::getauxval(libc::AT_SYSINFO_EHDR) };
+    let mut memory = Memory::new(std::process::id());
+    let mut image = Vec::new();
+    let mut page = [0; 4096];
+    while image.len() < 16 * page.len() {
+        if memory.read(base + image.len() as u64, &mut page).is_none() {
+            break;
+        }
+        image.extend_from_slice(&page);
+    }
+    Cfi::open(Rc::new(Elf::from_memory(image)?))
 }
 
 /// Function and place of each address in a file, from its symbols.
@@ -355,23 +693,14 @@ fn names(
     Some(named.collect())
 }
 
-/// The table of this process's binary, shared with others that run the same one.
-fn go_table(tables: &mut Tables, tgid: u32) -> Option<Rc<GoTable>> {
-    let file = File::open(format!("/proc/{tgid}/exe")).ok()?;
-    let meta = file.metadata().ok()?;
-    let key = (meta.dev(), meta.ino(), meta.ctime());
-    match tables.get(&key) {
-        Some(None) => return None,
-        Some(Some(known)) => {
-            if let Some(table) = known.upgrade() {
-                return Some(table);
-            }
-        }
-        None => {}
+fn java_frame(m: JavaMethod) -> Frame {
+    Frame {
+        app: !jvm::is_standard(&m.name),
+        name: m.name,
+        location: m.location,
+        file: "java".into(),
+        origin: Origin::Generated,
     }
-    let table = GoTable::open(file).map(Rc::new);
-    tables.insert(key, table.as_ref().map(Rc::downgrade));
-    table
 }
 
 fn java_frames(code: JavaCode) -> Vec<Frame> {
@@ -385,22 +714,13 @@ fn java_frames(code: JavaCode) -> Vec<Frame> {
             return vec![Frame::unnamed(what, Origin::Generated)];
         }
     };
-    methods
-        .into_iter()
-        .map(|m| Frame {
-            app: !jvm::is_standard(&m.name),
-            name: m.name,
-            location: m.location,
-            file: "java".into(),
-            origin: Origin::Generated,
-        })
-        .collect()
+    methods.into_iter().map(java_frame).collect()
 }
 
 /// Picks the frame that owns the cost of a stack, innermost first: the nearest
 /// code the application's authors wrote. Runtime plumbing never owns a cost; the
 /// code that called it does.
-fn owner(frames: &[&Frame]) -> Function {
+fn owner(frames: &[&Frame], thread: &str) -> Function {
     let named = |f: &Frame| Function {
         name: f.name.clone(),
         location: f.location.clone(),
@@ -414,7 +734,7 @@ fn owner(frames: &[&Frame]) -> Function {
     {
         return named(f);
     }
-    if let Some(f) = go_background(frames) {
+    if let Some(f) = go_background(frames).or_else(|| background(frames, thread)) {
         return f;
     }
     if let Some(f) = first(&named_and(Origin::Generated)) {
@@ -429,6 +749,57 @@ fn owner(frames: &[&Frame]) -> Function {
         Some(f) => named(f),
         None => Function::group("unresolved"),
     }
+}
+
+/// Threads on which a runtime works for itself. Collecting garbage and compiling
+/// are costs of their own, not of whatever helper was hit.
+fn background(frames: &[&Frame], thread: &str) -> Option<Function> {
+    let thread = |names: &[&str]| names.iter().any(|n| thread.starts_with(n));
+    let called = |names: &[&str]| {
+        let mut all = frames.iter().map(|f| &f.name);
+        all.any(|f| names.iter().any(|n| f.contains(n)))
+    };
+    let file = |name: &str| frames.iter().any(|f| f.file == name);
+    let group = if file("libjvm.so") {
+        if thread(&["C1 Comp", "C2 Comp"]) || called(&["CompileBroker::"]) {
+            "java compiler"
+        } else if thread(&[
+            "GC Thread",
+            "G1 ",
+            "ParGC",
+            "Shenandoah",
+            "ZWorker",
+            "ZDriver",
+        ]) || called(&[
+            "GangWorker::",
+            "WorkerThread::",
+            "GCTaskThread::",
+            "GCThread::",
+        ]) {
+            "java garbage collector"
+        } else {
+            return None;
+        }
+    } else if file("libcoreclr.so") || file("libclrgc.so") || file("libclrjit.so") {
+        if thread(&[".NET Server GC", ".NET BGC"]) || file("libclrgc.so") {
+            ".net garbage collector"
+        } else if thread(&[".NET Tiered"]) || file("libclrjit.so") {
+            ".net compiler"
+        } else {
+            return None;
+        }
+    } else if called(&["v8::internal::"]) {
+        if called(&["Marking", "Scaveng", "Sweep", "Evacuat"]) {
+            "javascript garbage collector"
+        } else if called(&["v8::internal::compiler::", "maglev::", "CompilationJob"]) {
+            "javascript compiler"
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+    Some(Function::group(group))
 }
 
 /// Work a Go program does with none of its own code on the stack: say what kind,
@@ -463,15 +834,81 @@ fn file_name(path: &str) -> String {
     path.rsplit('/').next().unwrap_or(path).into()
 }
 
-/// The language's own code inside a Rust or C program.
+/// The language's own code inside a Rust, C or C++ program.
 fn is_runtime(name: &str) -> bool {
+    // hashbrown is the hash table inside Rust's std.
+    const CRATES: [&str; 4] = ["std::", "core::", "alloc::", "hashbrown::"];
     const PREFIX: [&str; 9] = [
-        "std::", "core::", "alloc::", "<core::", "<alloc::", "<std::", "__rust", "_start", "__libc",
+        "__rust",
+        "_start",
+        "_init",
+        "__libc",
+        "__gnu_cxx::",
+        // Node's program is only the runtime of what it runs.
+        "v8::",
+        "cppgc::",
+        "node::",
+        "Builtins_",
     ];
-    PREFIX.iter().any(|p| name.starts_with(p))
-        || [" as std::", " as core::", " as alloc::"]
+    let name = without_types(name);
+    // "<core::iter::Map<..> as shop::Total>::total" is std's type in our trait,
+    // "<shop::Cart as core::fmt::Display>::fmt" is ours in std's.
+    let kind = name.trim_start_matches(['<', '&']);
+    let of_std = |s: &str| CRATES.iter().any(|c| s.starts_with(c));
+    let implements_std = || {
+        let (this, of) = kind.split_once(" as ").unwrap_or((kind, ""));
+        of_std(of) && !this.contains("::")
+    };
+    of_std(kind)
+        || implements_std()
+        || PREFIX.iter().any(|p| name.starts_with(p))
+        || is_built_in(name)
+}
+
+/// "<u64>::fmt", "<[shop::Item]>::sort": only the language itself can add
+/// functions to its built-in types.
+fn is_built_in(name: &str) -> bool {
+    const TYPES: [&str; 17] = [
+        "bool", "char", "str", "f32", "f64", "i8", "i16", "i32", "i64", "i128", "isize", "u8",
+        "u16", "u32", "u64", "u128", "usize",
+    ];
+    let Some(inner) = name.strip_prefix('<').filter(|n| !n.contains(" as ")) else {
+        return false;
+    };
+    inner.starts_with(['[', '(', '*'])
+        || TYPES
             .iter()
-            .any(|p| name.contains(p))
+            .any(|t| inner.strip_prefix(t).is_some_and(|r| r.starts_with('>')))
+}
+
+/// C++ shows a template's return type and every parameter: the "std::sort<..>"
+/// in "void std::sort<..>(..)".
+fn without_types(name: &str) -> &str {
+    let (mut depth, mut start, mut end) = (0u32, 0, name.len());
+    for (i, c) in name.char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' if !name[..i].ends_with('-') => depth = depth.saturating_sub(1),
+            '(' if depth == 0 => {
+                let own = name[i..].starts_with("(anonymous") || name[..i].ends_with("operator");
+                if !own {
+                    end = i;
+                    break;
+                }
+            }
+            ' ' if depth == 0
+                && !name[..i].ends_with("operator")
+                && !name[..i].ends_with("(anonymous") =>
+            {
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if end == name.len() {
+        return name; // no parameters: C or Rust
+    }
+    &name[start..end]
 }
 
 #[cfg(test)]
@@ -483,11 +920,30 @@ mod tests {
         for n in [
             "std::io::write",
             "<i32 as std::sys::IsMinusOne>::is_minus_one",
+            "<core::iter::adapters::map::Map<I, F> as shop::Total>::total",
+            "<hashbrown::raw::RawTable<(u64, shop::Item)>>::reserve_rehash",
+            "<[shop::Item]>::sort_unstable",
+            "<T as alloc::string::ToString>::to_string",
+            "<u64>::_fmt_inner",
+            "core::num::<impl u64>::_fmt",
             "__libc_start_main",
+            "void std::__introsort_loop<shop::Item*, long>(shop::Item*, shop::Item*, long)",
+            "std::vector<shop::Item, std::allocator<shop::Item> >::operator[](unsigned long)",
         ] {
             assert!(is_runtime(n), "{n}");
         }
-        for n in ["auth_worker::verify_token", "main", "standard_deviation"] {
+        for n in [
+            "auth_worker::verify_token",
+            "main",
+            "standard_deviation",
+            "<shop::Cart>::total",
+            "<shop::Cart as shop::Total>::total",
+            "<shop::Cart as core::fmt::Display>::fmt",
+            "std::string shop::render<int>(std::vector<int> const&)",
+            "(anonymous namespace)::price(std::string const&)",
+            "shop::Cart::operator()(int) const",
+            "shop::Cart::add(std::string)",
+        ] {
             assert!(!is_runtime(n), "{n}");
         }
     }
@@ -508,7 +964,7 @@ mod tests {
     }
 
     fn owner_of(frames: &[Frame]) -> String {
-        owner(&frames.iter().collect::<Vec<_>>()).name
+        owner(&frames.iter().collect::<Vec<_>>(), "").name
     }
 
     #[test]
@@ -529,7 +985,7 @@ mod tests {
             (
                 "verifyToken",
                 vec![
-                    f(Program, "v8::internal::Runtime_StringAdd", true),
+                    f(Program, "v8::internal::Runtime_StringAdd", false),
                     f(Generated, "Builtin:StringAdd", false),
                     f(Generated, "verifyToken", true),
                     f(Program, "node::Start", true),
@@ -555,6 +1011,35 @@ mod tests {
         ] {
             assert_eq!(owner_of(&stack), want);
         }
+    }
+
+    #[test]
+    fn background_work_of_a_runtime_is_grouped() {
+        let lib = |file: &str, name: &str| Frame {
+            file: file.into(),
+            ..frame(Origin::Library, name, false)
+        };
+        let group = |f: Frame, thread: &str| owner(&[&f], thread).name;
+        for (want, file, name, thread) in [
+            ("[java garbage collector]", "libjvm.so", "", "GC Thread#3"),
+            (
+                "[java garbage collector]",
+                "libjvm.so",
+                "GangWorker::loop()",
+                "java",
+            ),
+            ("[java compiler]", "libjvm.so", "", "C2 CompilerThre"),
+            ("[libjvm.so]", "libjvm.so", "", "VM Thread"),
+            ("[.net compiler]", "libclrjit.so", "", ".NET TP Worker"),
+            ("[libssl.so.3]", "libssl.so.3", "", "GC Thread#3"),
+        ] {
+            assert_eq!(group(lib(file, name), thread), want);
+        }
+        let v8 = "v8::internal::ConcurrentMarking::RunMajor";
+        assert_eq!(
+            group(frame(Origin::Program, v8, false), "node"),
+            "[javascript garbage collector]"
+        );
     }
 
     #[test]
