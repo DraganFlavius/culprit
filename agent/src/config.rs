@@ -35,6 +35,8 @@ pub struct Config {
     pub risk: Risk,
     #[serde(default)]
     pub clickhouse: Option<ClickHouse>,
+    #[serde(default)]
+    pub otlp: Option<Otlp>,
     /// (class, CIDR) learned from the cluster at run time.
     #[serde(skip)]
     learned: Vec<(u16, String)>,
@@ -131,6 +133,27 @@ pub struct ClickHouse {
     pub user: String,
     #[serde(default = "default_spool")]
     pub spool_mib: u64,
+    /// Certificates to trust besides the public ones, as PEM.
+    #[serde(default)]
+    pub ca: String,
+}
+
+/// Secrets come from OTEL_EXPORTER_OTLP_HEADERS, never from this file.
+#[derive(Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Otlp {
+    /// Without "/v1/metrics" at the end.
+    pub url: String,
+    /// Many functions make many series. Costs per workload are always sent.
+    #[serde(default = "yes")]
+    pub functions: bool,
+    #[serde(default = "default_spool")]
+    pub spool_mib: u64,
+    #[serde(default)]
+    pub ca: String,
+}
+fn yes() -> bool {
+    true
 }
 fn default_user() -> String {
     "default".into()
@@ -216,6 +239,14 @@ impl Config {
             c.agent.budget_percent > 0.0 && c.agent.budget_percent <= 100.0,
             "agent.budget_percent must be in (0, 100]"
         );
+        let urls = [
+            c.clickhouse.as_ref().map(|t| &t.url),
+            c.otlp.as_ref().map(|t| &t.url),
+        ];
+        for url in urls.into_iter().flatten() {
+            let ok = reqwest::Url::parse(url).is_ok_and(|u| u.scheme().starts_with("http"));
+            anyhow::ensure!(ok, "export needs an address like http://host:port");
+        }
         if let Some(ch) = &c.clickhouse {
             let ok = |ch: char| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.';
             anyhow::ensure!(
@@ -407,6 +438,8 @@ mod tests {
             format!("{BASE}{}", class("internet", "1.0.0.0/8")),
             format!("{BASE}{}", class("x", "10.0.0.0/99")),
             format!("{BASE}[clickhouse]\nurl='http://x'\ntable='t; DROP'\n"),
+            format!("{BASE}[otlp]\nurl='collector:4318'\n"),
+            format!("{BASE}[otlp]\nurl='http://collector:4318'\npassword='x'\n"),
         ] {
             assert!(Config::parse(&bad).is_err(), "accepted: {bad}");
         }

@@ -229,7 +229,7 @@ static void http_sink(double down, const char *dir)
 		if (now(CLOCK_MONOTONIC) - start < down) { dprintf(s, "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); refused++; }
 		else if (body) {
 			char *t = strstr(b, "insert_deduplication_token="), path[512]; t = t ? t + 27 : "none";
-			snprintf(path, sizeof path, "%s/%.*s.jsonl", dir, (int)strcspn(t, " &"), t);
+			snprintf(path, sizeof path, "%s/%.*s.gz", dir, (int)strcspn(t, " &"), t);
 			FILE *f = fopen(path, "w"); fwrite(body, 1, want, f); fclose(f);
 			f = fopen("/tmp/out/http-head.txt", "w"); fprintf(f, "refused=%d\n%.*s", refused, (int)(body - b), b); fclose(f);
 			dprintf(s, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");

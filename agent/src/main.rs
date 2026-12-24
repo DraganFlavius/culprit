@@ -336,11 +336,7 @@ fn daemon(a: &Args, cfg: Config) -> Result<()> {
     let (need, confirm) = (cfg.agent.learn_windows, cfg.agent.confirm_windows);
     let file = a.out.join("baseline.json");
     let mut baseline = Baseline::load(&file)?;
-    let mut exporter = cfg
-        .clickhouse
-        .clone()
-        .map(|c| export::Exporter::start(c, &a.out))
-        .transpose()?;
+    let mut exporters = export::Exporters::start(&cfg, &a.out)?;
     let node = std::env::var("NODE_NAME").unwrap_or_else(|_| {
         fs::read_to_string("/proc/sys/kernel/hostname")
             .map_or("unknown".into(), |h| h.trim().into())
@@ -352,16 +348,10 @@ fn daemon(a: &Args, cfg: Config) -> Result<()> {
         length.as_secs()
     );
     while !STOP.load(Ordering::Relaxed) {
-        let lost = exporter.as_ref().map_or(0, export::Exporter::lost_rows);
-        let mut r = engine.window(length, &baseline.known(need), lost)?;
+        let mut r = engine.window(length, &baseline.known(need), exporters.lost_rows())?;
         let changes = tracker.settle(&mut r, confirm);
         save(&r, &a.out)?;
-        if let Some(e) = &mut exporter {
-            // A full disk must not stop the measuring.
-            if let Err(err) = e.write(&r, &node) {
-                eprintln!("export: {err:#}");
-            }
-        }
+        exporters.write(&r, &changes, &node);
         for c in changes {
             let w = &r.workloads[c.workload];
             let line = serde_json::json!({ "time": r.unix_time, "node": node, "workload": w.name,
@@ -377,9 +367,7 @@ fn daemon(a: &Args, cfg: Config) -> Result<()> {
             }
         }
     }
-    if let Some(e) = &exporter {
-        e.finish(EXPORT_GRACE);
-    }
+    exporters.finish(EXPORT_GRACE);
     Ok(())
 }
 

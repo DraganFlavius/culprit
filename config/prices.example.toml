@@ -65,3 +65,7 @@ confirm_windows = 3    # a cost change must last this long; an attack never wait
 # url = "http://clickhouse.observability:8123"
 # table = "culprit.windows"
 # functions_table = "culprit.functions"   # leave out to export workloads only
+
+# [otlp]                # OpenTelemetry; headers from OTEL_EXPORTER_OTLP_HEADERS. See docs/export.md
+# url = "http://otel-collector.observability:4318"
+# functions = false     # costs per workload only

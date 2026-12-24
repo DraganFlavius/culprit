@@ -53,4 +53,4 @@ A destination IP address can be personal data under GDPR. It appears in `report.
 
 ## Where it goes
 
-Reports stay in the state directory on the node. Data leaves the node only for the Kubernetes API server and, if configured, your ClickHouse. There is no telemetry.
+Reports stay in the state directory on the node. Data leaves the node only for the Kubernetes API server and, if configured, your ClickHouse or OpenTelemetry collector. There is no telemetry.

@@ -24,6 +24,7 @@ flowchart LR
   price --> html[report.json, report.html]
   price --> log[Changes as JSON lines]
   price -. optional .-> ch[(Your ClickHouse)]
+  price -. optional .-> otel[Your OpenTelemetry collector]
 ```
 
 | Path | What |

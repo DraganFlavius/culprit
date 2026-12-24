@@ -26,7 +26,7 @@ sudo target/release/culprit report --prices prices.toml --seconds 60 --out befor
 sudo target/release/culprit report --prices prices.toml --seconds 60 --baseline before/report.json --out after
 ```
 
-`report` looks once and writes `report.json` and `report.html`. `daemon` repeats every window, learns each workload's normal, prints changes as JSON lines and can export to your own ClickHouse.
+`report` looks once and writes `report.json` and `report.html`. `daemon` repeats every window, learns each workload's normal, prints changes as JSON lines and can export to your own ClickHouse or OpenTelemetry collector, and through it to Prometheus, Kafka, S3 and others ([docs/export.md](docs/export.md)).
 
 On Kubernetes, with the image built from the `Dockerfile` and pushed to your registry:
 
@@ -72,14 +72,13 @@ How it works, what each setting costs, and what to do when a name is missing: [d
 - Bytes exclude TCP/IP headers and retransmits. Received UDP is not counted. A socket's last bytes, up to 64 KiB, are reported when it next moves data or closes: late, not lost.
 - Service resolution follows kernel NAT (kube-proxy iptables and nftables). IPVS is picked up from the connection table with a delay; Cilium's own load balancing is untested.
 - A node that joins later is recognised by the first traffic to one of its pods, within a minute; what was sent until then is listed as `unknown-zone`.
-- Export goes to ClickHouse only; no Kafka or S3 yet.
 - The baseline is an average of the learning period, so a strong daily rhythm can look like a regression. Learn over a full day where that matters.
 - Sensitive files are matched by absolute path, so a relative path or symlink evades that one signal.
 - An idle core still costs money: a cheaper function lowers the bill only when requests or node count go down.
 
 ## Open core
 
-Everything in this repository is open source and complete on its own: the probes, the agent, the baseline and the verdicts, reports, the ClickHouse export and the Helm chart. **What is open here stays open.** The agent has no licence key, no telemetry and no feature that asks for a paid product.
+Everything in this repository is open source and complete on its own: the probes, the agent, the baseline and the verdicts, reports, the exports and the Helm chart. **What is open here stays open.** The agent has no licence key, no telemetry and no feature that asks for a paid product.
 
 Commercial additions, if any, will be separate products that read the exported data: many clusters in one place, reconciliation with cloud invoices, audit reports.
 

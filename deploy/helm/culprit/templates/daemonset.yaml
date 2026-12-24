@@ -59,6 +59,10 @@ spec:
             - name: CLICKHOUSE_PASSWORD
               valueFrom: { secretKeyRef: { name: {{ . }}, key: {{ $.Values.clickhouse.secretKey }} } }
             {{- end }}
+            {{- with .Values.otlp.secretName }}
+            - name: OTEL_EXPORTER_OTLP_HEADERS
+              valueFrom: { secretKeyRef: { name: {{ . }}, key: {{ $.Values.otlp.secretKey }} } }
+            {{- end }}
           securityContext:
             readOnlyRootFilesystem: true
             allowPrivilegeEscalation: false

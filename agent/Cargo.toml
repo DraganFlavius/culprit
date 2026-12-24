@@ -15,6 +15,7 @@ culprit-abi = { path = "../common" }
 anyhow = "1.0"
 aya = "0.16.0"
 blazesym = { version = "0.2", default-features = false, features = ["demangle", "dwarf", "zlib"] }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 gimli = { version = "0.34", default-features = false, features = ["read"] }
 libc = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }

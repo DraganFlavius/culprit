@@ -13,6 +13,11 @@ config: ""
 clickhouse:
   secretName: ""
   secretKey: password
+# Secret holding headers for the collector, as "Authorization=Bearer%20TOKEN"; used
+# when the config has [otlp].
+otlp:
+  secretName: ""
+  secretKey: headers
 
 # Baseline, last report and unsent batches survive restarts here, on the node.
 stateDir: /var/lib/culprit

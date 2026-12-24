@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Compares every report with what the workloads say really happened."""
-import json, pathlib, re, sys
+import gzip, json, pathlib, re, sys
 
 log, out = open(sys.argv[1], errors="replace").read(), pathlib.Path(sys.argv[2])
 failed = 0
@@ -93,8 +93,8 @@ check("normal load: full detail inside budget", inc["quality"]["overhead"]["leve
 events = [json.loads(l) for l in (out / "daemon.log").read_text().splitlines()]
 check("daemon stops cleanly", "### daemon exit 0" in log)
 check("daemon reports exactly one change: the attack", [(e["workload"], e["to"]) for e in events] == [("shop/web-frontend", "suspicious_process")], str([(e["workload"], e["to"]) for e in events]))
-batches = sorted((out / "rows").glob("*.jsonl"))
-load = lambda some: [json.loads(l) for b in some for l in b.read_text().splitlines()]
+batches = sorted((out / "rows").glob("*.gz"))
+load = lambda some: [json.loads(l) for b in some for l in gzip.decompress(b.read_bytes()).splitlines()]
 rows = load(b for b in batches if not b.stem.endswith(".functions"))
 funcs = load(b for b in batches if b.stem.endswith(".functions"))
 head = (out / "http-head.txt").read_text()
@@ -108,7 +108,7 @@ named = [r for r in rows if not r["workload"].startswith("(culprit)") and not r[
 for field in ("cpu_usd", "net_usd"):
     a, b = total(named, field), total(funcs, field)
     check(f"functions add up to their workloads: {field}", a > 0 and abs(a - b) <= 1e-6 * a, f"{a:.6f} vs {b:.6f}")
-check("spool is empty afterwards", not list((out / "daemon" / "spool").glob("*.jsonl")))
+check("spool is empty afterwards", not list((out / "daemon" / "spool").glob("*.gz")))
 check("password travels in a header, not the URL", "secret" not in head.splitlines()[1] and "secret" in head)
 
 print(f"\n{'FAILED: ' + str(failed) if failed else 'all checks passed'}")
