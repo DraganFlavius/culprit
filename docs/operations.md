@@ -4,7 +4,7 @@ For whoever runs culprit on a cluster.
 
 ## Before you install
 
-- Linux 5.15 or later with BTF and cgroup v2; on ARM, 6.0 or later. `ls /sys/kernel/btf/vmlinux` and `stat -fc %T /sys/fs/cgroup` (must say `cgroup2fs`) tell.
+- BTF, cgroup v2 and Linux 5.15 or later or RHEL 9; on ARM, 6.0 or later. `ls /sys/kernel/btf/vmlinux` and `stat -fc %T /sys/fs/cgroup` (must say `cgroup2fs`) tell.
 - A price sheet with your own rates: start from [`config/prices.example.toml`](../config/prices.example.toml) and see [pricing.md](pricing.md). Nodes with different prices need one release each, separated by `nodeSelector`.
 - A namespace that admits `hostPID`, `hostNetwork`, `hostPath` and the six capabilities listed in [`SECURITY.md`](../SECURITY.md). With Pod Security admission that is the level `privileged`, although the container itself is not privileged.
 

@@ -13,7 +13,7 @@ use aya::{
         fentry::FEntryLinkId,
         fexit::FExitLinkId,
         perf_event::{PerfEventConfig, PerfEventScope, SamplePolicy, SoftwareEvent},
-        FEntry, FExit, KProbe, PerfEvent, ProgramError, TracePoint,
+        BtfTracePoint, FEntry, FExit, KProbe, PerfEvent, ProgramError, TracePoint,
     },
     util::online_cpus,
     Btf, Ebpf, EbpfLoader, Pod,
@@ -199,9 +199,16 @@ impl Probes {
     }
 
     fn attach_tracepoints(&mut self) -> Result<()> {
+        for (name, tp) in [
+            ("cr_connect", "inet_sock_set_state"),
+            ("cr_exec", "sched_process_exec"),
+        ] {
+            let p: &mut BtfTracePoint = self.bpf.program_mut(name).context(name)?.try_into()?;
+            p.load(tp, &self.btf)
+                .with_context(|| format!("load {name}"))?;
+            p.attach().with_context(|| format!("attach {tp}"))?;
+        }
         for (name, cat, tp) in [
-            ("cr_connect", "sock", "inet_sock_set_state"),
-            ("cr_exec", "sched", "sched_process_exec"),
             ("cr_open", "syscalls", "sys_enter_openat"),
             ("cr_bpf", "syscalls", "sys_enter_bpf"),
         ] {

@@ -54,7 +54,7 @@ if busy["verdict"] != "normal":
 check("the guilty function is named", "verify_token" in workload(inc, "shop/checkout-api")["explanation"])
 sig = workload(report("signals"), "shop/image-resizer")
 why = " ".join(x for k in sig["risks"] for x in k["reasons"])
-check("metadata query and eBPF load are seen", "metadata" in why and "eBPF" in why)
+check("metadata query and eBPF load are seen", "metadata" in why and "eBPF" in why, why)
 
 # 2. Money: bytes must match to the last one.
 for phase, key in (("exact-blocking", "reports"), ("exact-fast", "nb-writer"), ("exact-slow", "nb-writer"), ("exact-sendfile", "sendfile"),
