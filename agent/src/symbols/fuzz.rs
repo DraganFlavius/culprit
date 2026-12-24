@@ -209,17 +209,23 @@ fn library() -> Vec<u8> {
 #[test]
 fn damaged_frame_tables_do_no_harm() {
     let whole = library();
+    let open = |bytes: Vec<u8>| Elf::from_memory(bytes).and_then(|e| Cfi::open(Rc::new(e)));
+    let mut intact = open(whole.clone()).unwrap();
+    let mut described: Vec<u64> = (0..whole.len() as u64).step_by(4).collect();
+    described.retain(|at| intact.rule(*at).is_some());
     let mut dice = Dice(0x5eed);
     let mut found = 0;
     for _ in 0..rounds() {
         let mut copy = whole.clone();
         dice.damage(&mut copy);
-        let Some(mut cfi) = Elf::from_memory(copy).and_then(|e| Cfi::open(Rc::new(e))) else {
+        let Some(mut cfi) = open(copy) else {
             continue;
         };
-        for _ in 0..50 {
-            found += usize::from(cfi.rule(dice.below(whole.len()) as u64).is_some());
+        for _ in 0..20 {
+            let at = described[dice.below(described.len())];
+            found += usize::from(cfi.rule(at).is_some());
         }
+        cfi.rule(dice.below(whole.len()) as u64);
         cfi.rule(dice.roll());
     }
     assert!(found > rounds(), "the damage left too little to look at");

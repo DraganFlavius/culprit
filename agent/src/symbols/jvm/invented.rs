@@ -63,8 +63,9 @@ impl Jvm {
                 segments: o(),
                 log2: o(),
             },
-            block: o(),
+            // In this order: the flag is inside the header.
             used: o(),
+            block: o(),
             blob_name: o(),
             frame: FrameFields {
                 size: o(),
