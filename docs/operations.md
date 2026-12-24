@@ -30,7 +30,7 @@ For whoever runs culprit on a cluster.
 
 With OpenTelemetry the same lines arrive as log records with a severity, see [export.md](export.md). Costs do not page anyone: they are confirmed for three windows and can wait for the morning.
 
-**A finding is not wrong but not wanted?** A workload whose job is to look suspicious belongs in `[risk] trusted_workloads`. A release that is meant to cost more becomes normal after a week (`accept_after_days`).
+**A finding is not wrong but not wanted?** Network plugins (Cilium, Calico, the AWS and GKE ones, Antrea, OVN) are expected to load eBPF. Any other workload whose job is to look suspicious, a security sensor for example, belongs in `[risk] trusted_workloads`. A release that is meant to cost more becomes normal after a week (`accept_after_days`).
 
 ## Is it healthy?
 
@@ -41,6 +41,7 @@ Kubernetes asks the agent once a minute whether it still measures, and restarts 
 | `culprit.agent.overhead` or `quality.overhead` in the report | above `budget_percent` for long |
 | `quality.overhead.level` | not `full`: it sheds detail to stay in its budget |
 | `quality.lost`, `quality.export_lost_rows` | anything: data is missing, and which |
+| `quality.hidden_processes` | anything: AppArmor or SELinux confines the agent, and it cannot look into these processes |
 | no data from a node that exists | the pod does not run there |
 
 ## Upgrade, roll back, remove

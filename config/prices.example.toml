@@ -60,7 +60,7 @@ accept_after_days = 7  # then a new level of cost is the normal one; 0 = never
 
 [risk]
 # Workloads whose job is to look suspicious.
-# trusted_workloads = ["kube-system/cilium/*"]
+# trusted_workloads = ["falco/falco/*"]
 
 # [clickhouse]          # password from CLICKHOUSE_PASSWORD; tables in deploy/clickhouse.sql
 # url = "http://clickhouse.observability:8123"

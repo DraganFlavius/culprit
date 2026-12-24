@@ -26,6 +26,7 @@
       "additionalProperties": false,
       "properties": { "secretName": { "type": "string" }, "secretKey": { "type": "string" } }
     },
+    "seLinuxOptions": { "type": "object" },
     "stateDir": { "type": "string", "pattern": "^/." },
     "resources": { "type": "object" },
     "priorityClassName": { "type": "string" },

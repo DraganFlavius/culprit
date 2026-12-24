@@ -26,6 +26,7 @@ check("nothing is accused while the shop is healthy", all(w["verdict"] == "norma
 told = events("agent.log")
 for t in told:
     print("     ", t["workload"], t["from"], "->", t["to"], t["explanation"])
+    print("        ", *(f"{r['exe']}: {r['reasons']}" for r in named.get(t["workload"], {"risks": []})["risks"][:2]))
 said = {(t["workload"], t["to"]) for t in told}
 # Other services of this machine have their own life: this script runs in one.
 in_pods = {s for s in said if s[0].split("/")[0] in ("shop", "kube-system", "culprit", "default")}
@@ -53,6 +54,7 @@ for name, where, want in (("reports", "directly", "internet"), ("mailer", "throu
 print("      address translation:", incident["quality"].get("nat"), "|", incident["quality"].get("kubernetes"))
 overhead = incident["quality"]["overhead"]
 check("the agent stays below its budget", overhead["probes_percent"] + overhead["daemon_percent"] < 1, overhead)
+check("no process is hidden from the agent", incident["quality"]["hidden_processes"] == 0, incident["quality"]["hidden_processes"])
 check("nothing was lost", not incident["quality"]["lost"], incident["quality"]["lost"])
 
 check("the health check answers", "measuring" in (out / "health.txt").read_text(), (out / "health.txt").read_text().strip())

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    collect::{is_system, starts_containers, Hits, Process, Workload, GIB},
+    collect::{connects_pods, is_system, starts_containers, Hits, Process, Workload, GIB},
     config::{Config, UNKNOWN},
     governor::{Level, Overhead},
 };
@@ -139,6 +139,8 @@ pub struct Quality {
     /// Private traffic whose zone is unknown: counted, listed, not priced.
     pub unpriced_bytes: u64,
     pub export_lost_rows: u64,
+    /// Processes the agent may not look at: no names, and attacks are missed.
+    pub hidden_processes: usize,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -368,7 +370,7 @@ fn one(
             if cfg.risk.trusts(&w.name) {
                 return None;
             }
-            let (score, reasons) = score(cfg, p, c, base, starts_containers(&w.name));
+            let (score, reasons) = score(cfg, p, c, base, &w.name);
             (score > 0).then(|| ProcessRisk {
                 pid: *pid,
                 exe: p.exe.clone(),
@@ -545,7 +547,7 @@ fn score(
     p: &Process,
     cores: f64,
     base: Option<&WorkloadReport>,
-    runtime: bool,
+    workload: &str,
 ) -> (u32, Vec<String>) {
     let mut s = 0;
     let mut why = Vec::new();
@@ -553,9 +555,11 @@ fn score(
         s += points;
         why.push(reason);
     };
-    if runtime && p.exe.starts_with(RUNC_COPY) {
+    let mut in_place = true;
+    if starts_containers(workload) && p.exe.starts_with(RUNC_COPY) {
         // Expected there, and only there. Everything else about it still counts.
     } else if p.exe.starts_with("/memfd:") {
+        in_place = false;
         add(50, "runs from memory, no file on disk".into());
     } else if let Some(d) = cfg
         .risk
@@ -563,6 +567,7 @@ fn score(
         .iter()
         .find(|d| p.exe.starts_with(*d))
     {
+        in_place = false;
         add(40, format!("executable lives in {d}"));
     } else if p.exe.ends_with(" (deleted)") {
         add(15, "executable was deleted after start".into());
@@ -575,8 +580,10 @@ fn score(
             add(15, format!("burns {cores:.2} cores"));
         }
     }
-    // A known program keeps its habits; a stranger does not inherit them.
-    let usual = |h: &str| !unknown && base.is_some_and(|b| b.known_habits.contains(h));
+    // A known program keeps its habits; a stranger does not inherit them. What
+    // connects the pods has some by nature, on a node that has just started too.
+    let by_nature = in_place && connects_pods(workload);
+    let usual = |h: &str| by_nature || !unknown && base.is_some_and(|b| b.known_habits.contains(h));
     for h in habits(cfg, p).iter().filter(|h| !usual(h)) {
         match h.as_str() {
             // Almost no application does this; rootkits do.
@@ -1213,6 +1220,31 @@ mod tests {
             run(w, Some(&base)).workloads[0].verdict,
             Verdict::SuspiciousProcess
         );
+    }
+
+    #[test]
+    fn a_network_plugin_may_do_its_job_on_a_new_node_but_no_more() {
+        let judged = |name: &str, exe: &str| {
+            let mut w = workload(5.0, &[("main", 20)]);
+            w.name = name.into();
+            let p = w.processes.get_mut(&7).unwrap();
+            p.exe = exe.into();
+            p.bpf_loads = 40;
+            p.sensitive = vec!["/var/run/secrets/kubernetes.io/serviceaccount/token".into()];
+            run(w, None).workloads[0].verdict
+        };
+        let attack = Verdict::SuspiciousProcess;
+        let agent = "/usr/bin/cilium-agent";
+        let cilium = "kube-system/cilium/cilium-agent";
+        assert_eq!(judged(cilium, agent), Verdict::Normal);
+        assert_eq!(
+            judged("kube-system/aws-node/x", "/app/agent"),
+            Verdict::Normal
+        );
+        assert_eq!(judged("shop/cilium/cilium-agent", agent), attack);
+        assert_eq!(judged("kube-system/cilium-like/x", agent), attack);
+        assert_eq!(judged(cilium, "/tmp/cilium-agent"), attack);
+        assert_eq!(judged(cilium, "/memfd:x (deleted)"), attack);
     }
 
     #[test]

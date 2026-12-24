@@ -78,6 +78,8 @@ pub struct Workload {
 struct Evidence {
     cgroup: u64,
     exe: String,
+    /// The system does not let us look at this process.
+    hidden: bool,
     fresh: bool,
     sensitive: Vec<String>,
     bpf_loads: u64,
@@ -124,6 +126,24 @@ pub fn starts_containers(workload: &str) -> bool {
     last == POD_RUNTIME || last.strip_suffix(".service").is_some_and(service)
 }
 
+/// Whether a workload connects the pods of a node. Loading eBPF, talking to the
+/// API and asking the cloud for addresses is its job, and it does so whenever a
+/// node or a pod starts. The namespace belongs to whoever runs the cluster.
+pub fn connects_pods(workload: &str) -> bool {
+    const PLUGINS: [&str; 9] = [
+        "kube-system/cilium/",
+        "cilium/cilium/",
+        "kube-system/anetd/", // GKE Dataplane V2
+        "kube-system/aws-node/",
+        "kube-system/calico-node/",
+        "calico-system/calico-node/",
+        "kube-system/antrea-agent/",
+        "openshift-ovn-kubernetes/ovnkube-node/",
+        "kube-system/kube-proxy/",
+    ];
+    PLUGINS.iter().any(|p| workload.starts_with(p))
+}
+
 impl Collector {
     pub fn new(cluster: Option<Cluster>, java_names: bool) -> Self {
         let mut c = Self {
@@ -164,11 +184,20 @@ impl Collector {
     }
 
     fn evidence(&mut self, tgid: u32, cgroup: u64) -> &mut Evidence {
-        self.evidence.entry(tgid).or_insert_with(|| Evidence {
-            cgroup,
-            exe: exe_of(tgid),
-            ..Default::default()
+        self.evidence.entry(tgid).or_insert_with(|| {
+            let (exe, hidden) = exe_of(tgid);
+            Evidence {
+                cgroup,
+                exe,
+                hidden,
+                ..Default::default()
+            }
         })
+    }
+
+    /// Processes that did something and that AppArmor or SELinux keeps from us.
+    pub fn hidden(&self) -> usize {
+        self.evidence.values().filter(|e| e.hidden).count()
     }
 
     /// Takes in events and samples. Called often, so short-lived processes are
@@ -181,7 +210,7 @@ impl Collector {
             match s.kind {
                 SignalKind::Exec => {
                     self.symbols.forget(s.tgid); // same pid, new image
-                    let mut exe = exe_of(s.tgid);
+                    let (mut exe, hidden) = exe_of(s.tgid);
                     if exe.is_empty() {
                         exe = s.path;
                     }
@@ -191,6 +220,7 @@ impl Collector {
                     let fresh = Evidence {
                         cgroup: s.cgroup,
                         exe,
+                        hidden,
                         fresh: true,
                         ..Default::default()
                     };
@@ -547,10 +577,16 @@ fn own(cgroups: &HashMap<u64, PathBuf>, total: &HashMap<&Path, u64>) -> Vec<(u64
         .collect()
 }
 
-fn exe_of(tgid: u32) -> String {
-    fs::read_link(format!("/proc/{tgid}/exe"))
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default()
+/// The program of a process, and whether we were refused to know it. A kernel
+/// thread has none and a process that is gone has none any more: no refusal.
+fn exe_of(tgid: u32) -> (String, bool) {
+    match fs::read_link(format!("/proc/{tgid}/exe")) {
+        Ok(p) => (p.to_string_lossy().into_owned(), false),
+        Err(e) => (
+            String::new(),
+            e.kind() == std::io::ErrorKind::PermissionDenied,
+        ),
+    }
 }
 
 #[cfg(test)]

@@ -271,6 +271,7 @@ impl Engine {
                 lost,
                 unpriced_bytes: 0,
                 export_lost_rows: export_lost,
+                hidden_processes: self.collector.hidden(),
             },
         };
         Ok(analyze(&self.cfg, &win, &workloads, known))

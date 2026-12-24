@@ -256,6 +256,16 @@ fn quality(r: &Report) -> Vec<(&'static str, String)> {
     if let Some(k) = &q.kubernetes {
         v.push(("Kubernetes", k.clone()));
     }
+    if q.hidden_processes > 0 {
+        v.push((
+            "Hidden",
+            format!(
+                "{} processes may not be looked at, because AppArmor or SELinux confines the agent: \
+                 their functions have no names and an attack in them can be missed",
+                q.hidden_processes
+            ),
+        ));
+    }
     if q.export_lost_rows > 0 {
         v.push((
             "Export",
@@ -458,7 +468,7 @@ mod tests {
             "node": text, "node_usd_month": 1.0, "vcpus": 1, "seconds": 1.0, "hz": 49, "idle_cores": 0.0,
             "idle_usd_month": 0.0, "agent_cores": 0.0, "agent_usd_month": 0.0, "net_usd_month": 0.0,
             "quality": { "overhead": { "probes_percent": 0.2, "daemon_percent": 0.3, "budget_percent": 1.0, "level": "full" },
-                "nat": text, "kubernetes": text, "lost": {}, "unpriced_bytes": 5_000_000, "export_lost_rows": 0 },
+                "nat": text, "kubernetes": text, "lost": {}, "unpriced_bytes": 5_000_000, "export_lost_rows": 0, "hidden_processes": 2 },
             "workloads": [{ "name": text, "cores": 0.0, "cpu_usd_month": 1.0, "net_usd_month": 0.0,
                 "usd_month": 1.0, "baseline_usd_month": null, "verdict": "suspicious_process", "explanation": text,
                 "functions": [{ "name": text, "location": text, "cores": 1.0, "usd_month": 1.0, "error": 0.1, "baseline_usd_month": null }],
