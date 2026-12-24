@@ -67,12 +67,12 @@ How it works, what each setting costs, and what to do when a name is missing: [d
 
 ## Known limits
 
-- Tested end to end on x86_64 with stock Ubuntu kernels 5.15 and 6.8, and on x86 and ARM with Linux 7.0. On Kubernetes with upstream components on x86, and with k3s on x86 and ARM; not yet on a managed service such as EKS, GKE or AKS. Needs 5.15 or later with BTF and cgroup v2; on ARM, 6.0 or later.
+- Tested end to end on x86_64 with stock Ubuntu kernels 5.15 and 6.8, and on x86 and ARM with Linux 7.0. On Kubernetes with upstream components on x86, and with k3s under systemd on x86 and ARM; not yet on a managed service such as EKS, GKE or AKS, nor on nodes that enforce SELinux. Needs 5.15 or later with BTF and cgroup v2; on ARM, 6.0 or later.
 - Ruby and PHP code is not split into functions yet, and Node, Python and .NET need the setting above. The cost per workload is exact in every language.
 - Memory is priced per workload, not per function, and only when your price sheet says what a GiB costs. Without that, CPU stands for the whole price of a node.
 - NAT gateways, load balancers and the import of cloud invoices are not modelled.
 - Bytes exclude TCP/IP headers and retransmits. Received UDP is not counted. A socket's last bytes, up to 64 KiB, are reported when it next moves data or closes: late, not lost.
-- Service resolution follows kernel NAT (kube-proxy iptables and nftables). IPVS is picked up from the connection table with a delay; Cilium's own load balancing is untested.
+- Service resolution follows kernel NAT (kube-proxy iptables and nftables). Cilium in place of kube-proxy is tested as well. IPVS is picked up from the connection table with a delay.
 - A node that joins later is recognised by the first traffic to one of its pods, within a minute; what was sent until then is listed as `unknown-zone`.
 - More traffic with the same mix of functions is taken for more work, not a regression. A workload without traffic gives no such hint: if its work has a daily rhythm, learn over a full day.
 - Sensitive files are matched by absolute path, so a relative path or symlink evades that one signal. The type of a loaded eBPF program is read from the caller's memory, so a process that swaps it at the right moment evades that one.
