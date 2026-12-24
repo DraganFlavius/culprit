@@ -73,5 +73,9 @@ pods = [p for p in load("pods.json")["items"] if p["status"]["phase"] == "Runnin
 check("it did not restart by itself", len(pods) == 1 and pods[0]["status"]["containerStatuses"][0]["restartCount"] == 0)
 programs = (out / "programs.txt").read_text()
 check("nothing is left in the kernel after removal", " cr_" not in programs, "no bpftool here" if "no bpftool" in programs else f"{programs.count('name ')} programs of others")
+denied = out / "denied.txt"
+if denied.exists():
+    seen = [l for l in denied.read_text().splitlines() if "culprit" in l]
+    check("SELinux enforces, and denied the agent nothing", not seen, "\n".join(seen[:5]))
 print("FAILED" if failed else "passed")
 sys.exit(bool(failed))

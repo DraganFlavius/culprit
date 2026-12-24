@@ -8,6 +8,8 @@
 # NETWORK=cilium: Cilium in place of flannel and kube-proxy, as many managed
 # clusters have it.
 # KUBERNETES=oldest: the oldest version that the chart accepts, on x86.
+# STEP=build only fetches and builds what the test needs, STEP=test only tests with
+# it: rhel.sh does the second in a virtual machine.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 out=$PWD/target/k3s
@@ -19,27 +21,34 @@ case $(uname -m) in
 esac
 [ "${KUBERNETES:-}" != oldest ] || k3s=v1.25.16+k3s4 sum=6e35d44f6b026c30537e22c9033dd1c959b8ea9714795ce688f7baadf445eacc
 export KUBECONFIG=$out/kubeconfig PATH=$out/bin:$PATH
-sudo rm -rf "$out" "$state"
-mkdir -p "$out/bin" "$out/shop"
 say() { echo "[${SECONDS}s] $*"; }
 
-curl -sfL --retry 5 --retry-all-errors -o "$out/bin/k3s" "https://github.com/k3s-io/k3s/releases/download/${k3s/+/%2B}/$binary"
-echo "$sum  $out/bin/k3s" | sha256sum -c --quiet
-chmod +x "$out/bin/k3s"
-ln -s k3s "$out/bin/kubectl"
-if ! command -v helm >/dev/null; then
-  file=helm-$helm-linux-$arch.tar.gz
-  (cd "$out" && curl -sfL --retry 5 --retry-all-errors --remote-name-all "https://get.helm.sh/$file" "https://get.helm.sh/$file.sha256sum" &&
-    sha256sum -c --quiet "$file.sha256sum" && tar -xzf "$file" --strip-components=1 -C bin "linux-$arch/helm")
-fi
+if [ "${STEP:-}" != test ]; then
+  sudo rm -rf "$out"
+  mkdir -p "$out/bin" "$out/shop"
+  curl -sfL --retry 5 --retry-all-errors -o "$out/bin/k3s" "https://github.com/k3s-io/k3s/releases/download/${k3s/+/%2B}/$binary"
+  echo "$sum  $out/bin/k3s" | sha256sum -c --quiet
+  chmod +x "$out/bin/k3s"
+  ln -s k3s "$out/bin/kubectl"
+  if ! cp "$(command -v helm)" "$out/bin/" 2>/dev/null; then
+    file=helm-$helm-linux-$arch.tar.gz
+    (cd "$out" && curl -sfL --retry 5 --retry-all-errors --remote-name-all "https://get.helm.sh/$file" "https://get.helm.sh/$file.sha256sum" &&
+      sha256sum -c --quiet "$file.sha256sum" && tar -xzf "$file" --strip-components=1 -C bin "linux-$arch/helm")
+  fi
 
-# The shop: small programs whose behaviour is known.
-gcc -O2 -g -o "$out/shop/loads" e2e/workloads/loads.c -lm
-rustc -O -g -o "$out/shop/checkout" e2e/workloads/checkout.rs
-printf 'FROM debian:trixie-slim\nCOPY loads checkout /bin/\n' > "$out/shop/Dockerfile"
-docker build -q -t shop:1 "$out/shop" >/dev/null
-[ -n "${CHART:-}" ] || docker build -q -t culprit:e2e . >/dev/null
-say "images built"
+  # The shop: small programs whose behaviour is known.
+  gcc -O2 -g -static -o "$out/shop/loads" e2e/workloads/loads.c -lm # runs on the node too
+  rustc -O -g -o "$out/shop/checkout" e2e/workloads/checkout.rs
+  printf 'FROM debian:trixie-slim\nCOPY loads checkout /bin/\n' > "$out/shop/Dockerfile"
+  docker build -q -t shop:1 "$out/shop" >/dev/null
+  images=shop:1; [ -n "${CHART:-}" ] || images="$images culprit:e2e"
+  [ -n "${CHART:-}" ] || docker build -q -t culprit:e2e . >/dev/null
+  # shellcheck disable=SC2086 # two words, two images
+  docker save -o "$out/images.tar" $images
+  say "images built"
+fi
+[ "${STEP:-}" != build ] || exit 0
+sudo rm -rf "$state"
 
 cleanup() {
   [ "$?" = 0 ] || { kubectl get pods -A -o wide; kubectl -n culprit describe pods | tail -30; sudo journalctl -u culprit-k3s --no-pager | tail -20; } || true
@@ -54,11 +63,17 @@ sudo ip link add shopnet type dummy
 sudo ip addr add 203.0.113.50/32 dev shopnet
 "$out/shop/loads" sink & disown
 
+k3s_binary=$out/bin/k3s selinux=()
+if [ "$(getenforce 2>/dev/null)" = Enforcing ]; then
+  k3s_binary=/usr/local/bin/k3s selinux=(--selinux) # where its policy expects it
+  sudo install -m 755 "$out/bin/k3s" $k3s_binary
+  sudo restorecon $k3s_binary
+fi
 network=()
 [ "${NETWORK:-}" != cilium ] || network=(--flannel-backend=none --disable-network-policy --disable-kube-proxy)
-sudo systemd-run -q --unit=culprit-k3s -p Delegate=yes -p KillMode=process -p LimitNOFILE=1048576 "$out/bin/k3s" server \
+sudo systemd-run -q --unit=culprit-k3s -p Delegate=yes -p KillMode=process -p LimitNOFILE=1048576 "$k3s_binary" server \
   --disable traefik,servicelb,metrics-server,local-storage --node-name node-a --node-label topology.kubernetes.io/zone=eu-1a \
-  "${network[@]}" --write-kubeconfig "$KUBECONFIG" --write-kubeconfig-mode 644
+  "${network[@]}" "${selinux[@]}" --write-kubeconfig "$KUBECONFIG" --write-kubeconfig-mode 644
 within() { # seconds command...
   local end=$((SECONDS + $1)); shift
   until "$@" >/dev/null 2>&1; do [ $SECONDS -lt $end ] || { echo "gave up: $*"; return 1; }; sleep 2; done; }
@@ -68,9 +83,8 @@ if [ "${NETWORK:-}" = cilium ]; then
     --set k8sServiceHost=127.0.0.1 --set k8sServicePort=6443 --set operator.replicas=1 --set ipam.mode=kubernetes --set envoy.enabled=false >/dev/null
 fi
 within 300 kubectl wait --for=condition=Ready node/node-a --timeout=5s
-images=shop:1; [ -n "${CHART:-}" ] || images="$images culprit:e2e"
-# shellcheck disable=SC2086 # two words, two images
-docker save $images | sudo "$out/bin/k3s" ctr images import - >/dev/null
+sudo "$k3s_binary" ctr images import "$out/images.tar" >/dev/null
+rm -f "$out/images.tar"
 within 120 kubectl -n default get serviceaccount default
 say "Kubernetes $(kubectl version -o json | python3 -c 'import json, sys; print(json.load(sys.stdin)["serverVersion"]["gitVersion"])') on $(uname -r) $(uname -m)"
 
@@ -120,6 +134,7 @@ helm uninstall culprit --namespace culprit --wait >/dev/null
 within 60 sh -c '! pgrep -x "culprit|culprit-symbols"'
 # Programs and maps belong to the process and end with it. Is that so?
 sudo env "PATH=$PATH:/usr/sbin" bpftool prog show > "$out/programs.txt" 2>/dev/null || echo "no bpftool" > "$out/programs.txt"
+[ ${#selinux[@]} = 0 ] || sudo ausearch --message avc --start boot > "$out/denied.txt" 2>/dev/null || true
 say "removed"
 sudo chown -R "$(id -u)" "$out"/*.json
 python3 e2e/k3s/check.py "$out"
