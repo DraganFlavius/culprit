@@ -256,8 +256,12 @@ fn pod(v: &Value) -> Option<(String, Pod)> {
             }
         }
     }
+    // The kubelet starts some pods from files, a control plane for example. The API
+    // only mirrors those, under another uid; the cgroup has the original one.
+    let original = text(v, "/metadata/annotations/kubernetes.io~1config.mirror");
+    let uid = original.or_else(|| text(v, "/metadata/uid"))?;
     Some((
-        text(v, "/metadata/uid")?.to_string(),
+        uid.to_string(),
         Pod {
             namespace: text(v, "/metadata/namespace")?.to_string(),
             owner: owner(v).unwrap_or_else(|| name.clone()),
@@ -341,6 +345,11 @@ mod tests {
         let (_, b) = pod(&make("7f9b8c6d5f")).unwrap();
         assert_eq!((a.owner.as_str(), b.owner.as_str()), ("api", "api"));
         assert_eq!(a.containers["abc"], "web");
+
+        let mut mirrored = make("6d4cf56db6");
+        let hash = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+        mirrored["metadata"]["annotations"] = json!({"kubernetes.io/config.mirror": hash});
+        assert_eq!(pod(&mirrored).unwrap().0, hash, "the uid its cgroup has");
     }
 
     #[test]

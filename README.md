@@ -28,14 +28,16 @@ sudo target/release/culprit report --prices prices.toml --seconds 60 --baseline 
 
 `report` looks once and writes `report.json` and `report.html`. `daemon` repeats every window, learns each workload's normal, prints changes as JSON lines and can export to your own ClickHouse or OpenTelemetry collector, and through it to Prometheus, Kafka, S3 and others ([docs/export.md](docs/export.md)).
 
-On Kubernetes, with the image built from the `Dockerfile` and pushed to your registry:
+On Kubernetes, for x86 and ARM nodes:
 
 ```sh
-helm install culprit deploy/helm/culprit -n culprit --create-namespace \
-  --set image.repository=registry.example.com/culprit --set-file config=prices.toml
+helm install culprit oci://ghcr.io/draganflavius/charts/culprit --version 0.2.0 \
+  -n culprit --create-namespace --set-file config=prices.toml
 ```
 
-It needs neither privileged mode nor `CAP_SYS_ADMIN`, and refuses to start without your prices. [SECURITY.md](SECURITY.md) lists what it can access and what it records.
+The chart names the image by its digest, and both are signed: [SECURITY.md](SECURITY.md) shows how to verify them. To build your own, use the `Dockerfile` and set `image.repository`.
+
+It needs neither privileged mode nor `CAP_SYS_ADMIN`, and refuses to start without your prices. [SECURITY.md](SECURITY.md) lists what it can access and what it records, [docs/operations.md](docs/operations.md) how to roll it out, watch and remove it.
 
 ## How far to trust the numbers
 
@@ -65,12 +67,12 @@ How it works, what each setting costs, and what to do when a name is missing: [d
 
 ## Known limits
 
-- Tested end to end on x86_64 with stock Ubuntu kernels 5.15 and 6.8, and on x86 and ARM with Linux 7.0. The Kubernetes test runs on x86 only. Needs 5.15 or later with BTF and cgroup v2; on ARM, 6.0 or later.
+- Tested end to end on x86_64 with the stock kernels of Ubuntu 22.04 and 24.04 (5.15 and 6.8) and of RHEL 9 (5.14 with newer eBPF, as built by AlmaLinux), and on x86 and ARM with Linux 7.0. On Kubernetes with upstream components on x86, and with k3s under systemd: version 1.36 on x86 and ARM, 1.25 on x86, and a RHEL 9 node (AlmaLinux) with SELinux enforcing; not yet on a managed service such as EKS, GKE or AKS. Needs BTF, cgroup v2 and Linux 5.15 or later or RHEL 9; on ARM, 6.0 or later.
 - Ruby and PHP code is not split into functions yet, and Node, Python and .NET need the setting above. The cost per workload is exact in every language.
 - Memory is priced per workload, not per function, and only when your price sheet says what a GiB costs. Without that, CPU stands for the whole price of a node.
 - NAT gateways, load balancers and the import of cloud invoices are not modelled.
 - Bytes exclude TCP/IP headers and retransmits. Received UDP is not counted. A socket's last bytes, up to 64 KiB, are reported when it next moves data or closes: late, not lost.
-- Service resolution follows kernel NAT (kube-proxy iptables and nftables). IPVS is picked up from the connection table with a delay; Cilium's own load balancing is untested.
+- Service resolution follows kernel NAT (kube-proxy iptables and nftables). Cilium in place of kube-proxy is tested as well. IPVS is picked up from the connection table with a delay.
 - A node that joins later is recognised by the first traffic to one of its pods, within a minute; what was sent until then is listed as `unknown-zone`.
 - More traffic with the same mix of functions is taken for more work, not a regression. A workload without traffic gives no such hint: if its work has a daily rhythm, learn over a full day.
 - Sensitive files are matched by absolute path, so a relative path or symlink evades that one signal. The type of a loaded eBPF program is read from the caller's memory, so a process that swaps it at the right moment evades that one.

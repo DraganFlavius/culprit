@@ -7,10 +7,13 @@ on:
     tags: ["v*"]
   workflow_dispatch:
   pull_request:
-    paths: [.github/workflows/release.yml, Dockerfile, .dockerignore]
 
 permissions:
   contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   IMAGE: ghcr.io/draganflavius/culprit
@@ -37,6 +40,7 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
           grep -qx "version: $version" deploy/helm/culprit/Chart.yaml
           grep -qx "appVersion: \"$version\"" deploy/helm/culprit/Chart.yaml
+          grep -qx "## $version" CHANGELOG.md
           echo "version=$version" >> "$GITHUB_OUTPUT"
           [ "$PUBLISH" = true ] || exit 0
           [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "the tag says $GITHUB_REF_NAME, the code $version"; exit 1; }
@@ -131,9 +135,37 @@ jobs:
           cd dist
           sha256sum ./*.tgz ./*.tar.gz | tee SHA256SUMS
           [ "$PUBLISH" != true ] || cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
-      - name: Draft the release
+      - name: What is new
+        run: |
+          awk -v v="## $VERSION" '/^## / { on = $0 == v; next } on' CHANGELOG.md | sed '/./,$!d' > notes.md
+          cat notes.md; [ -s notes.md ]
+      - name: Attach the files to the release, or draft one
         if: env.PUBLISH == 'true'
-        run: gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes dist/*
+        run: |
+          # GitHub's own page makes the tag and the release in one step. Then the
+          # files join what is there.
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" --clobber dist/*
+            [ -n "$(gh release view "$GITHUB_REF_NAME" --json body --jq .body)" ] || gh release edit "$GITHUB_REF_NAME" --notes-file notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "$GITHUB_REF_NAME" --notes-file notes.md dist/*
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: env.PUBLISH != 'true'
         with: { name: rehearsal, path: dist, retention-days: 3 }
+
+  # What was published, installed the way the README says, from outside.
+  install:
+    needs: [version, publish]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: CHART="oci://$CHARTS/culprit --version $VERSION" e2e/k3s/run.sh
+        env: { VERSION: "${{ needs.version.outputs.version }}" }

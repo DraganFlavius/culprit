@@ -67,6 +67,12 @@ struct task_struct___cr {
 struct msghdr___cr {
 	void *msg_name;
 };
+struct linux_binprm___cr {
+	const char *filename;
+};
+struct filename___cr {
+	const char *name;
+};
 
 union nf_inet_addr {
 	__u32 all[4];
@@ -774,30 +780,18 @@ int BPF_PROG(cr_udp6_tx, struct sock___cr *sk, struct msghdr___cr *msg, __u64 le
 	return clock_out(t);
 }
 
-struct set_state_ctx {
-	__u64 common;
-	const void *skaddr;
-	int oldstate;
-	int newstate;
-	__u16 sport;
-	__u16 dport;
-	__u16 family;
-	__u16 protocol;
-	__u8 saddr[4];
-	__u8 daddr[4];
-	__u8 saddr_v6[16];
-	__u8 daddr_v6[16];
-};
-
-SEC("tracepoint/sock/inet_sock_set_state")
-int cr_connect(struct set_state_ctx *ctx)
+// By BTF, not as a classic tracepoint: the fixed layout of those is another one on
+// Red Hat's kernels, and nothing says so.
+SEC("tp_btf/inet_sock_set_state")
+int BPF_PROG(cr_connect, struct sock___cr *sk, int oldstate, int newstate)
 {
+	struct NatKey pair = {};
 	struct ConnKey key = {};
 	struct Ctrl *c;
 
 	// SYN_SENT is entered from connect(2), so "current" is the caller. Failed
 	// attempts count too: a blocked probe of the metadata service is a signal.
-	if (ctx->newstate != TCP_SYN_SENT)
+	if (newstate != TCP_SYN_SENT || sock_tuple(sk, &pair))
 		return 0;
 	c = ctrl();
 	if (!c)
@@ -805,8 +799,8 @@ int cr_connect(struct set_state_ctx *ctx)
 	key.epoch = c->epoch;
 	key.cgroup = bpf_get_current_cgroup_id();
 	key.tgid = bpf_get_current_pid_tgid() >> 32;
-	key.peer_port = ctx->dport;
-	bpf_probe_read_kernel(&key.peer, 16, ctx->daddr_v6); // v4 arrives v4-mapped
+	key.peer_port = pair.dport;
+	__builtin_memcpy(key.peer, pair.daddr, sizeof(key.peer)); // v4 is v4-mapped
 	key.class_id = classify((struct addr16 *)key.peer);
 	bump(&CONNS, &key, 1, DROP_CONN);
 	return 0;
@@ -829,34 +823,19 @@ static __always_inline struct Signal *reserve(__u32 kind)
 	return s;
 }
 
-struct sched_exec_ctx {
-	__u64 common;
-	__u32 filename_loc;
-	int pid;
-	int old_pid;
-};
-
-SEC("tracepoint/sched/sched_process_exec")
-int cr_exec(struct sched_exec_ctx *ctx)
+SEC("tp_btf/sched_process_exec")
+int BPF_PROG(cr_exec, struct task_struct___cr *task, int old_pid, struct linux_binprm___cr *bprm)
 {
 	struct Signal *s = reserve(SIG_EXEC);
 
 	if (!s)
 		return 0;
-	bpf_probe_read_kernel_str(s->path, sizeof(s->path),
-				  (void *)ctx + (ctx->filename_loc & 0xffff));
+	bpf_probe_read_kernel_str(s->path, sizeof(s->path), BPF_CORE_READ(bprm, filename));
 	bpf_ringbuf_submit(s, 0);
 	return 0;
 }
 
-struct openat_ctx {
-	__u64 common;
-	__u64 nr;
-	__u64 dfd;
-	const char *filename;
-};
-
-static __always_inline void sensitive_open(struct openat_ctx *ctx)
+static __always_inline void sensitive_open(struct filename___cr *name)
 {
 	__u32 zero = 0;
 	struct Signal *s;
@@ -866,7 +845,7 @@ static __always_inline void sensitive_open(struct openat_ctx *ctx)
 		return;
 	// The key is the whole buffer, so it must be zeroed past the NUL.
 	__builtin_memset(p, 0, sizeof(*p));
-	if (bpf_probe_read_user_str(p, sizeof(*p), ctx->filename) <= 0)
+	if (bpf_probe_read_kernel_str(p, sizeof(*p), BPF_CORE_READ(name, name)) <= 0)
 		return;
 	if (p->b[0] != '/' || !bpf_map_lookup_elem(&SENSITIVE, p))
 		return;
@@ -877,12 +856,16 @@ static __always_inline void sensitive_open(struct openat_ctx *ctx)
 	bpf_ringbuf_submit(s, 0);
 }
 
-SEC("tracepoint/syscalls/sys_enter_openat")
-int cr_open(struct openat_ctx *ctx)
+// Every way to open a file by name ends here, with the kernel's own copy of the
+// name. At the entry of the system call the name is still in the caller's memory,
+// where a page that was never touched cannot be read, and another thread can
+// change it. The function is do_file_open since Linux 7.0.
+SEC("fentry/do_filp_open")
+int BPF_PROG(cr_open, int dfd, struct filename___cr *name)
 {
 	__u64 t = clock_in();
 
-	sensitive_open(ctx);
+	sensitive_open(name);
 	return clock_out(t);
 }
 

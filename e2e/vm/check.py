@@ -51,10 +51,13 @@ if busy["verdict"] != "normal":
         w = workload(r, "shop/search-api")
         rates = {k: round(w[k]) for k in ("sent_per_second", "received_per_second")}
         print("     ", when, rates, [(f["name"], round(f["usd_month"] / w["cpu_usd_month"], 2), round(f["error"], 2)) for f in w["functions"]])
+for r, when, seen in ((inc, "incident", True), (late, "agent started after the attacker", False)):
+    why = " ".join(x for k in workload(r, "shop/web-frontend")["risks"] for x in k["reasons"])
+    check(f"{when}: the token it read {'is' if seen else 'cannot be'} seen", ("serviceaccount/token" in why) == seen, why)
 check("the guilty function is named", "verify_token" in workload(inc, "shop/checkout-api")["explanation"])
 sig = workload(report("signals"), "shop/image-resizer")
 why = " ".join(x for k in sig["risks"] for x in k["reasons"])
-check("metadata query and eBPF load are seen", "metadata" in why and "eBPF" in why)
+check("metadata query and eBPF load are seen", "metadata" in why and "eBPF" in why, why)
 
 # 2. Money: bytes must match to the last one.
 for phase, key in (("exact-blocking", "reports"), ("exact-fast", "nb-writer"), ("exact-slow", "nb-writer"), ("exact-sendfile", "sendfile"),
@@ -110,7 +113,8 @@ windows = len({r["time"] for r in rows})
 check("export survived the outage", int(re.search(r"refused=(\d+)", head)[1]) > 0 and windows >= 5, f"{windows} windows, {len(rows)} rows")
 hourly = float(re.search(r"^hourly_usd = ([\d.]+)", (pathlib.Path(__file__).parents[2] / "config/prices.example.toml").read_text(), re.M)[1])
 total = lambda rs, *fields: sum(r[f] for r in rs for f in fields)
-bill = {t: total([r for r in rows if r["time"] == t], "cpu_usd", "memory_usd", "idle_usd") / (next(r["seconds"] for r in rows if r["time"] == t) / 3600 * hourly) for t in {r["time"] for r in rows}}
+# Two windows can end in the same second: the last one is as short as it happens to be.
+bill = {(t, s): total([r for r in rows if (r["time"], r["seconds"]) == (t, s)], "cpu_usd", "memory_usd", "idle_usd") / (s / 3600 * hourly) for t, s in {(r["time"], r["seconds"]) for r in rows}}
 check("every window adds up to the price of the node", all(abs(v - 1) < 1e-6 for v in bill.values()), f"{min(bill.values()):.9f} to {max(bill.values()):.9f}")
 named = [r for r in rows if not r["workload"].startswith("(culprit)") and not r["workload"].startswith("(small")]
 for field in ("cpu_usd", "net_usd"):

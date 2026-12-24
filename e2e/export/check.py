@@ -26,11 +26,9 @@ WORKLOAD = "shop/image-resizer"
 
 rows = lines("windows.jsonl")
 clickhouse = collections.Counter()
-length = {}
-for r in rows:
-    clickhouse[r["time"]] += r["cpu_usd"] + r["memory_usd"] + r["idle_usd"]
-    length[r["time"]] = r["seconds"]
-off = [abs(usd / (NODE * length[t]) - 1) for t, usd in clickhouse.items()]
+for r in rows:  # two windows can end in the same second, the last one is cut short
+    clickhouse[r["time"], r["seconds"]] += r["cpu_usd"] + r["memory_usd"] + r["idle_usd"]
+off = [abs(usd / (NODE * length) - 1) for (_, length), usd in clickhouse.items()]
 check("ClickHouse: every window is the price of the node", len(off) >= 6 and max(off) < 1e-6, f"{len(off)} windows")
 check("ClickHouse: memory is part of it", sum(r["memory_usd"] for r in rows) > 0)
 whole = sum(r["cpu_usd"] for r in rows if r["workload"] == WORKLOAD)
@@ -50,8 +48,11 @@ for batch in lines("otel/metrics.jsonl"):
                 for p in points:
                     if attributes(p)["culprit.cost.type"] != "network":
                         otlp[int(p["timeUnixNano"]) // 10**9] += p["asDouble"]
-same = {t for t in clickhouse if abs(otlp[t] / clickhouse[t] - 1) < 1e-6}
-check("OpenTelemetry: the same bill in every window", same == set(clickhouse) == set(otlp), f"{len(same)} windows")
+by_time = collections.Counter()  # OpenTelemetry has no length of a window to tell two apart
+for (t, _), usd in clickhouse.items():
+    by_time[t] += usd
+same = {t for t in by_time if abs(otlp[t] / by_time[t] - 1) < 1e-6}
+check("OpenTelemetry: the same bill in every window", same == set(by_time) == set(otlp), f"{len(same)} windows")
 check("OpenTelemetry: seven metrics", len(names) >= 6 and names["culprit.function.cost"] > 0, dict(names))
 check("OpenTelemetry: says which cluster and node", all(r["k8s.cluster.name"] == "test" and r["k8s.node.name"] for r in resources), resources[0])
 

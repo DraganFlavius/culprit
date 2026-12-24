@@ -78,6 +78,8 @@ pub struct Workload {
 struct Evidence {
     cgroup: u64,
     exe: String,
+    /// The system does not let us look at this process.
+    hidden: bool,
     fresh: bool,
     sensitive: Vec<String>,
     bpf_loads: u64,
@@ -85,8 +87,12 @@ struct Evidence {
 }
 
 pub struct Collector {
+    /// Those that are there now.
     cgroups: HashMap<u64, PathBuf>,
+    /// And those that ended in this window, for their names.
+    seen: HashMap<u64, PathBuf>,
     cpu_last: HashMap<u64, u64>,
+    cpu_at: Instant,
     memory_at: Instant,
     memory_seconds: f64,
     window: HashMap<u64, Workload>,
@@ -101,9 +107,17 @@ const POD_RUNTIME: &str = "(pod)";
 const HOST: &str = "(host)";
 
 /// Whether a workload is part of the machine, not somebody's application: it gets
-/// busy with every container that starts, and nobody can roll it back.
+/// busy with every container that starts, or with what a person who is logged in
+/// types, and nobody can roll it back.
 pub fn is_system(workload: &str) -> bool {
-    workload == HOST || starts_containers(workload)
+    workload == HOST || starts_containers(workload) || is_login(workload)
+}
+
+/// `user.slice/user-1000.slice/session-8.scope`. Services of a user are not meant:
+/// rootless containers run there.
+fn is_login(workload: &str) -> bool {
+    let last = workload.rsplit('/').next().unwrap_or(workload);
+    workload.starts_with("user.slice/") && last.starts_with("session-") && last.ends_with(".scope")
 }
 
 pub fn starts_containers(workload: &str) -> bool {
@@ -124,11 +138,31 @@ pub fn starts_containers(workload: &str) -> bool {
     last == POD_RUNTIME || last.strip_suffix(".service").is_some_and(service)
 }
 
+/// Whether a workload connects the pods of a node. Loading eBPF, talking to the
+/// API and asking the cloud for addresses is its job, and it does so whenever a
+/// node or a pod starts. The namespace belongs to whoever runs the cluster.
+pub fn connects_pods(workload: &str) -> bool {
+    const PLUGINS: [&str; 9] = [
+        "kube-system/cilium/",
+        "cilium/cilium/",
+        "kube-system/anetd/", // GKE Dataplane V2
+        "kube-system/aws-node/",
+        "kube-system/calico-node/",
+        "calico-system/calico-node/",
+        "kube-system/antrea-agent/",
+        "openshift-ovn-kubernetes/ovnkube-node/",
+        "kube-system/kube-proxy/",
+    ];
+    PLUGINS.iter().any(|p| workload.starts_with(p))
+}
+
 impl Collector {
     pub fn new(cluster: Option<Cluster>, java_names: bool) -> Self {
         let mut c = Self {
             cgroups: HashMap::new(),
+            seen: HashMap::new(),
             cpu_last: HashMap::new(),
+            cpu_at: Instant::now(),
             memory_at: Instant::now(),
             memory_seconds: 0.0,
             window: HashMap::new(),
@@ -158,17 +192,31 @@ impl Collector {
         }
         let mut found = HashMap::new();
         walk(cgroup_root(), &mut found);
-        // Keep names of cgroups that vanished during this window.
-        self.cgroups.retain(|id, _| self.window.contains_key(id));
-        self.cgroups.extend(found);
+        self.seen.retain(|id, _| self.window.contains_key(id));
+        self.seen.extend(found.clone());
+        self.cgroups = found;
+    }
+
+    /// When the CPU counters were read last: a window ends there.
+    pub fn read_at(&self) -> Instant {
+        self.cpu_at
     }
 
     fn evidence(&mut self, tgid: u32, cgroup: u64) -> &mut Evidence {
-        self.evidence.entry(tgid).or_insert_with(|| Evidence {
-            cgroup,
-            exe: exe_of(tgid),
-            ..Default::default()
+        self.evidence.entry(tgid).or_insert_with(|| {
+            let (exe, hidden) = exe_of(tgid);
+            Evidence {
+                cgroup,
+                exe,
+                hidden,
+                ..Default::default()
+            }
         })
+    }
+
+    /// Processes that did something and that AppArmor or SELinux keeps from us.
+    pub fn hidden(&self) -> usize {
+        self.evidence.values().filter(|e| e.hidden).count()
     }
 
     /// Takes in events and samples. Called often, so short-lived processes are
@@ -181,7 +229,7 @@ impl Collector {
             match s.kind {
                 SignalKind::Exec => {
                     self.symbols.forget(s.tgid); // same pid, new image
-                    let mut exe = exe_of(s.tgid);
+                    let (mut exe, hidden) = exe_of(s.tgid);
                     if exe.is_empty() {
                         exe = s.path;
                     }
@@ -191,6 +239,7 @@ impl Collector {
                     let fresh = Evidence {
                         cgroup: s.cgroup,
                         exe,
+                        hidden,
                         fresh: true,
                         ..Default::default()
                     };
@@ -314,12 +363,13 @@ impl Collector {
     fn account_cpu(&mut self) {
         let mut spent: HashMap<&Path, u64> = HashMap::new();
         let mut now = HashMap::new();
+        self.cpu_at = Instant::now();
         for (id, path) in &self.cgroups {
-            if let Some(total) = usage_usec(path) {
-                let before = self.cpu_last.get(id).copied().unwrap_or(0);
-                spent.insert(path, total.saturating_sub(before));
-                now.insert(*id, total);
-            }
+            let before = self.cpu_last.get(id).copied().unwrap_or(0);
+            // Unreadable this time: what it uses is counted at the next one.
+            let total = usage_usec(path).unwrap_or(before);
+            spent.insert(path, total.saturating_sub(before));
+            now.insert(*id, total);
         }
         for (id, usec) in own(&self.cgroups, &spent) {
             self.window.entry(id).or_default().cpu_seconds += usec as f64 / 1e6;
@@ -381,7 +431,7 @@ impl Collector {
     }
 
     fn name(&mut self, cgroup: u64) -> (String, Option<String>) {
-        let Some(path) = self.cgroups.get(&cgroup) else {
+        let Some(path) = self.seen.get(&cgroup) else {
             return (format!("cgroup:{cgroup}"), None);
         };
         let Some(p) = parse_cgroup_path(&path.to_string_lossy()) else {
@@ -547,10 +597,16 @@ fn own(cgroups: &HashMap<u64, PathBuf>, total: &HashMap<&Path, u64>) -> Vec<(u64
         .collect()
 }
 
-fn exe_of(tgid: u32) -> String {
-    fs::read_link(format!("/proc/{tgid}/exe"))
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default()
+/// The program of a process, and whether we were refused to know it. A kernel
+/// thread has none and a process that is gone has none any more: no refusal.
+fn exe_of(tgid: u32) -> (String, bool) {
+    match fs::read_link(format!("/proc/{tgid}/exe")) {
+        Ok(p) => (p.to_string_lossy().into_owned(), false),
+        Err(e) => (
+            String::new(),
+            e.kind() == std::io::ErrorKind::PermissionDenied,
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -562,6 +618,28 @@ mod tests {
             "[node]\nhourly_usd=0.1\nlabel='x'\n[internet]\ntx_usd_per_gb=0.09\nrx_usd_per_gb=0.0",
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_restarted_service_counts_once_and_a_failed_read_counts_later() {
+        let dir = std::env::temp_dir().join(format!("culprit-restart-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let used = |usec: u64| fs::write(dir.join("cpu.stat"), format!("usage_usec {usec}\n"));
+        let mut c = Collector::new(None, false);
+        // The same path, but the second cgroup is another one than the first.
+        c.seen = HashMap::from([(1, dir.clone()), (2, dir.clone())]);
+        c.cgroups = HashMap::from([(2, dir.clone())]);
+        c.cpu_last = HashMap::from([(1, 9_000_000)]);
+        used(3_000_000).unwrap();
+        c.account_cpu();
+        fs::remove_file(dir.join("cpu.stat")).unwrap();
+        c.account_cpu();
+        used(4_000_000).unwrap();
+        c.account_cpu();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(c.window.len(), 1);
+        assert_eq!(c.window[&2].cpu_seconds, 4.0);
+        assert_eq!(c.name(1), c.name(2));
     }
 
     #[test]

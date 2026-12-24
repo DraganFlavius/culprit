@@ -13,7 +13,7 @@ use aya::{
         fentry::FEntryLinkId,
         fexit::FExitLinkId,
         perf_event::{PerfEventConfig, PerfEventScope, SamplePolicy, SoftwareEvent},
-        FEntry, FExit, KProbe, PerfEvent, ProgramError, TracePoint,
+        BtfTracePoint, FEntry, FExit, KProbe, PerfEvent, ProgramError, TracePoint,
     },
     util::online_cpus,
     Btf, Ebpf, EbpfLoader, Pod,
@@ -199,18 +199,41 @@ impl Probes {
     }
 
     fn attach_tracepoints(&mut self) -> Result<()> {
-        for (name, cat, tp) in [
-            ("cr_connect", "sock", "inet_sock_set_state"),
-            ("cr_exec", "sched", "sched_process_exec"),
-            ("cr_open", "syscalls", "sys_enter_openat"),
-            ("cr_bpf", "syscalls", "sys_enter_bpf"),
+        for (name, tp) in [
+            ("cr_connect", "inet_sock_set_state"),
+            ("cr_exec", "sched_process_exec"),
         ] {
-            let p: &mut TracePoint = self.bpf.program_mut(name).context(name)?.try_into()?;
-            p.load().with_context(|| format!("load {name}"))?;
-            p.attach(cat, tp)
-                .with_context(|| format!("attach {cat}:{tp}"))?;
+            let p: &mut BtfTracePoint = self.bpf.program_mut(name).context(name)?.try_into()?;
+            p.load(tp, &self.btf)
+                .with_context(|| format!("load {name}"))?;
+            p.attach().with_context(|| format!("attach {tp}"))?;
         }
-        Ok(())
+        let p: &mut TracePoint = self
+            .bpf
+            .program_mut("cr_bpf")
+            .context("cr_bpf")?
+            .try_into()?;
+        p.load().context("load cr_bpf")?;
+        p.attach("syscalls", "sys_enter_bpf")
+            .context("attach sys_enter_bpf")?;
+
+        let p: &mut FEntry = self
+            .bpf
+            .program_mut("cr_open")
+            .context("cr_open")?
+            .try_into()?;
+        match p
+            .load("do_file_open", &self.btf)
+            .or_else(|_| p.load("do_filp_open", &self.btf))
+        {
+            Ok(()) => p.attach().map(drop).context("attach cr_open"),
+            // Renamed once already. One signal less is no reason to measure nothing.
+            Err(ProgramError::Btf(e)) => {
+                eprintln!("culprit: opened files are not watched on this kernel: {e}");
+                Ok(())
+            }
+            Err(e) => Err(e).context("load cr_open"),
+        }
     }
 
     fn attach_cpu(&mut self, hz: u64) -> Result<()> {

@@ -3,14 +3,26 @@
 //! An attack counts at once. A cost change must last: a rollout, a cron job or a
 //! cold cache makes one window expensive and is nobody's problem.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, path::Path};
 
-use crate::analyze::{Report, Verdict};
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
 
-#[derive(Default)]
+use crate::{
+    analyze::{Report, Verdict},
+    baseline::{load_state, write_atomic},
+};
+
+/// A workload that is gone for so many seconds has no findings any more.
+const FORGET: u64 = 24 * 3600;
+
+#[derive(Default, Serialize, Deserialize)]
 struct State {
     open: Option<Verdict>,
+    #[serde(skip)]
     pending: Option<(Verdict, u32)>,
+    /// When the workload was last seen, in Unix seconds.
+    seen: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -23,14 +35,42 @@ pub struct Change {
 #[derive(Default)]
 pub struct Tracker {
     states: HashMap<String, State>,
+    changed: bool,
 }
 
 impl Tracker {
+    /// Findings outlive a restart of the agent: an upgrade must not report all of
+    /// them again, nor leave one open that ends meanwhile.
+    pub fn load(path: &Path) -> Result<Self> {
+        let states = load_state(path)?;
+        Ok(Self {
+            states,
+            changed: false,
+        })
+    }
+
+    /// Whether there is something new to save.
+    pub fn changed(&self) -> bool {
+        self.changed
+    }
+
+    pub fn save(&mut self, path: &Path) -> Result<()> {
+        let open: HashMap<_, _> = self
+            .states
+            .iter()
+            .filter(|(_, s)| s.open.is_some())
+            .collect();
+        write_atomic(path, &serde_json::to_vec(&open)?)?;
+        self.changed = false;
+        Ok(())
+    }
+
     /// Rewrites each verdict to the confirmed one and returns what changed.
     pub fn settle(&mut self, r: &mut Report, need: u32) -> Vec<Change> {
         let mut changes = Vec::new();
         for (i, w) in r.workloads.iter_mut().enumerate() {
             let s = self.states.entry(w.name.clone()).or_default();
+            s.seen = r.unix_time;
             let open = s.open.unwrap_or(Verdict::Normal);
             let seen = w.verdict;
             // Traffic that was not counted exactly cannot close a traffic finding,
@@ -47,7 +87,8 @@ impl Tracker {
                 _ => 1,
             };
             if seen == Verdict::SuspiciousProcess || count >= need {
-                (s.open, s.pending) = (Some(seen), None);
+                s.open = Some(seen).filter(|v| *v != Verdict::Normal);
+                s.pending = None;
                 changes.push(Change {
                     workload: i,
                     from: open,
@@ -65,6 +106,10 @@ impl Tracker {
                 ),
             };
         }
+        let known = self.states.len();
+        self.states
+            .retain(|_, s| r.unix_time.saturating_sub(s.seen) < FORGET);
+        self.changed |= !changes.is_empty() || self.states.len() < known;
         changes
     }
 }
@@ -130,6 +175,36 @@ mod tests {
         let (shown, events) = feed(&seen);
         assert_eq!(shown.last(), Some(&Traffic));
         assert_eq!(events, [(Normal, Traffic)]);
+    }
+
+    #[test]
+    fn findings_outlive_a_restart_but_not_their_workload() {
+        let file = std::env::temp_dir().join(format!("crt-{}", std::process::id()));
+        let mut t = Tracker::load(&file).unwrap();
+        assert_eq!(t.settle(&mut one(Attack, true), 3).len(), 1);
+        assert!(t.changed());
+        t.save(&file).unwrap();
+        assert!(!t.changed());
+
+        let mut t = Tracker::load(&file).unwrap();
+        assert_eq!(t.settle(&mut one(Attack, true), 3), [], "said before");
+        let ends: Vec<Change> = (0..3)
+            .flat_map(|_| t.settle(&mut one(Normal, true), 3))
+            .collect();
+        assert_eq!((ends[0].from, ends[0].to), (Attack, Normal));
+        t.save(&file).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"{}");
+
+        t.settle(&mut one(Attack, true), 3);
+        let mut later = one(Normal, true);
+        later.unix_time = FORGET;
+        later.workloads[0].name = "another".into();
+        t.settle(&mut later, 3);
+        assert_eq!(t.states.len(), 1);
+        std::fs::write(&file, b"{\"w\":{\"op").unwrap();
+        assert!(Tracker::load(&file).unwrap().states.is_empty());
+        assert!(!file.exists(), "put aside");
+        std::fs::remove_file(file.with_extension("damaged")).unwrap();
     }
 
     #[test]

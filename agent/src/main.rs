@@ -11,6 +11,7 @@ mod config;
 mod conntrack;
 mod export;
 mod governor;
+mod health;
 mod k8s;
 mod net;
 mod probes;
@@ -35,14 +36,17 @@ use baseline::{write_atomic, Baseline};
 use collect::{Collector, Workload};
 use config::Config;
 use governor::{Governor, Level};
+use health::Heartbeat;
 use probes::{cgroup_root, Probes, DROP_NAMES};
 
 const USAGE: &str = "\
 culprit report --prices FILE [--seconds 60] [--baseline report.json] [--out DIR]
 culprit daemon --prices FILE --state DIR
+culprit health --state DIR
 
 report  observes once and writes report.json and report.html
 daemon  repeats every window, learns each workload's baseline, exports, reports changes
+health  fails if the daemon with that state has stopped measuring
 
 Read-only: it never blocks or changes a workload. Needs a kernel with BTF and
 CAP_BPF, CAP_PERFMON, CAP_NET_ADMIN, CAP_SYS_PTRACE, CAP_DAC_READ_SEARCH.";
@@ -108,9 +112,9 @@ struct Engine {
     dropped: [u64; DROP_NAMES.len()],
     note: Option<String>,
     /// Up to when everything has been read from the kernel.
-    read_until: Instant,
     /// Of the node.
     memory_gib: f64,
+    heartbeat: Heartbeat,
 }
 
 impl Engine {
@@ -162,8 +166,8 @@ impl Engine {
             vcpus,
             dropped,
             note,
-            read_until: Instant::now(),
             memory_gib,
+            heartbeat: Heartbeat::none(),
         })
     }
 
@@ -208,13 +212,14 @@ impl Engine {
     fn window(&mut self, length: Duration, known: &Known, export_lost: u64) -> Result<Report> {
         // Counting never stops, so a window begins where the last one was read,
         // not after the report, the export and the API calls in between.
-        let started = std::mem::replace(&mut self.read_until, Instant::now());
+        let started = self.collector.read_at();
         let deadline = Instant::now() + length;
         let mut tick = Instant::now() + TICK;
         while Instant::now() < deadline && !STOP.load(Ordering::Relaxed) {
             thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
             self.collector.poll(&mut self.probes);
             if Instant::now() >= tick {
+                self.heartbeat.beat();
                 // Drain first: every epoch then has one detail level throughout.
                 self.collector.flush(&mut self.probes, &self.cfg)?;
                 self.governor.check(&mut self.probes)?;
@@ -223,8 +228,7 @@ impl Engine {
             }
         }
         self.collector.flush(&mut self.probes, &self.cfg)?;
-        self.read_until = Instant::now();
-        let seconds = (self.read_until - started).as_secs_f64();
+        let seconds = (self.collector.read_at() - started).as_secs_f64();
         let mut workloads = self.collector.take_window(&self.cfg);
         if let Err(e) = self.learn_nodes(&mut workloads) {
             self.note = Some(format!("new nodes may be missing: {e:#}"));
@@ -264,6 +268,7 @@ impl Engine {
                 lost,
                 unpriced_bytes: 0,
                 export_lost_rows: export_lost,
+                hidden_processes: self.collector.hidden(),
             },
         };
         Ok(analyze(&self.cfg, &win, &workloads, known))
@@ -307,6 +312,12 @@ fn zone_note(cfg: &mut Config, z: &k8s::Zones) -> String {
     format!("zone {own}, {n} ranges learned from nodes")
 }
 
+fn warn(what: &str, done: Result<()>) {
+    if let Err(e) = done {
+        eprintln!("cannot {what}: {e:#}");
+    }
+}
+
 fn save(r: &Report, dir: &Path) -> Result<()> {
     write_atomic(&dir.join("report.json"), &serde_json::to_vec_pretty(r)?)?;
     write_atomic(&dir.join("report.html"), report::html(r).as_bytes())
@@ -343,7 +354,9 @@ fn daemon(a: &Args, cfg: Config) -> Result<()> {
             .map_or("unknown".into(), |h| h.trim().into())
     });
     let mut engine = Engine::start(cfg)?;
-    let mut tracker = alerts::Tracker::default();
+    engine.heartbeat = Heartbeat::start(&a.out)?;
+    let findings = a.out.join("findings.json");
+    let mut tracker = alerts::Tracker::load(&findings)?;
     eprintln!(
         "watching {node}, one report every {}s ...",
         length.as_secs()
@@ -351,7 +364,11 @@ fn daemon(a: &Args, cfg: Config) -> Result<()> {
     while !STOP.load(Ordering::Relaxed) {
         let mut r = engine.window(length, &baseline.known(need), exporters.lost_rows())?;
         let changes = tracker.settle(&mut r, confirm);
-        save(&r, &a.out)?;
+        // A full disk must not stop the measuring.
+        warn("save the report", save(&r, &a.out));
+        if tracker.changed() {
+            warn("save the findings", tracker.save(&findings));
+        }
         exporters.write(&r, &changes, &node);
         for c in changes {
             let w = &r.workloads[c.workload];
@@ -366,7 +383,7 @@ fn daemon(a: &Args, cfg: Config) -> Result<()> {
         let learning = baseline.learning(need);
         let lesson = baseline.observe(&r, need, accept);
         if lesson.changed {
-            baseline.save(&file)?;
+            warn("save the baseline", baseline.save(&file));
         }
         if learning > 0 && baseline.learning(need) == 0 {
             eprintln!("baseline learned for all workloads seen so far");
@@ -422,6 +439,23 @@ fn main() -> ExitCode {
             // Nobody reads what this process would print. It ends with the agent.
             let end = symbols::native::serve();
             return end.map_or(ExitCode::FAILURE, |()| ExitCode::SUCCESS);
+        }
+        Some("health") => {
+            let dir = std::env::args().skip_while(|a| a != "--state").nth(1);
+            return match dir.map(|d| health::check(Path::new(&d))) {
+                Some(Ok(age)) => {
+                    println!("measuring, seen {} s ago", age.as_secs());
+                    ExitCode::SUCCESS
+                }
+                Some(Err(e)) => {
+                    eprintln!("error: {e:#}");
+                    ExitCode::FAILURE
+                }
+                None => {
+                    eprintln!("error: --state is required");
+                    ExitCode::FAILURE
+                }
+            };
         }
         Some("--help") => {
             println!("{USAGE}");

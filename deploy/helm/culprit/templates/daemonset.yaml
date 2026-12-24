@@ -33,6 +33,9 @@ spec:
         {{- end }}
       annotations:
         checksum/config: {{ sha256sum $config }} # new prices restart the agent
+        {{- if semverCompare "<1.30-0" .Capabilities.KubeVersion.Version }}
+        container.apparmor.security.beta.kubernetes.io/agent: unconfined
+        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -67,6 +70,12 @@ spec:
             readOnlyRootFilesystem: true
             allowPrivilegeEscalation: false
             seccompProfile: { type: RuntimeDefault }
+            # The default profiles let a container look only at containers like itself:
+            # programs of the host and of privileged pods would stay without a name.
+            {{- if semverCompare ">=1.30-0" .Capabilities.KubeVersion.Version }}
+            appArmorProfile: { type: Unconfined }
+            {{- end }}
+            seLinuxOptions: {{ toJson .Values.seLinuxOptions }}
             capabilities:
               drop: ["ALL"]
               # Not privileged and no SYS_ADMIN.
@@ -77,6 +86,12 @@ spec:
                 - SYS_PTRACE          # read other processes' executable names
                 - DAC_READ_SEARCH     # read binaries inside containers for symbols
                 - CHECKPOINT_RESTORE  # symbols of binaries deleted after start
+          # A process that hangs looks alive to Kubernetes. This asks whether it measures.
+          livenessProbe:
+            exec: { command: ["/culprit", "health", "--state", "/var/lib/culprit"] }
+            initialDelaySeconds: 60
+            periodSeconds: 60
+            timeoutSeconds: 10
           resources: {{ toJson .Values.resources }}
           volumeMounts:
             - { name: config, mountPath: /etc/culprit, readOnly: true }
