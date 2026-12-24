@@ -84,6 +84,23 @@ jobs:
         if: always()
         with: { name: cilium, path: "target/k3s\n!target/k3s/bin\n!target/k3s/shop\n!target/k3s/kubeconfig", retention-days: 14 }
 
+  rhel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libbpf-dev qemu-system-x86 busybox-static cpio rpm2cpio xz-utils zstd iproute2 iptables
+          sudo chmod a+rw /dev/kvm
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Three incidents at once, on the kernel of RHEL 9 in a VM
+        run: KERNEL=rhel9 WORK=$PWD/target/rhel e2e/vm/run.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: rhel, path: "target/rhel/console.log\ntarget/rhel/result", retention-days: 14 }
+
   end-to-end:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
