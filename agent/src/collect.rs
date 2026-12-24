@@ -68,6 +68,8 @@ pub struct Workload {
     /// Sampled detail: one stack per 64 KiB, weighted by the bytes it stands for.
     pub traffic_by_function: HashMap<(u16, Function), Hits>,
     pub traffic_by_peer: HashMap<(u16, String), u64>,
+    /// Some of it had no price only because its destination had not been looked up.
+    pub unsettled: bool,
 }
 
 /// What a process has done since it started. Outlives the window: a stolen token
@@ -417,6 +419,7 @@ impl Collector {
 }
 
 fn merge(into: &mut Workload, w: Workload) {
+    into.unsettled |= w.unsettled;
     into.cpu_seconds += w.cpu_seconds;
     into.memory_gib += w.memory_gib;
     into.samples += w.samples;

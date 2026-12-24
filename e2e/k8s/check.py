@@ -30,6 +30,8 @@ for name, cls, peer in (("shop/reports/worker", "cross-az", "10.244.9.10:9000"),
     check(f"{name}: ClusterIP billed as {cls}", [x["class"] for x in t] == [cls], str([(x["class"], x["top_peer"]) for x in t]))
     check(f"{name}: real pod behind the Service shown", bool(t) and (t[0]["top_peer"] or "").startswith(peer), t[0]["top_peer"] if t else "")
 q = incident["quality"]
+held = sum(w["memory_gib"] for w in incident["workloads"]) + incident["idle_memory_gib"] + incident["agent_memory_gib"] + incident["small_memory_gib"]
+check("memory of all pods and what is left are the node", H["shop/checkout/api"]["memory_gib"] > 0 and abs(held / incident["memory_gib"] - 1) < 0.01, f"{held:.3f} of {incident['memory_gib']:.3f} GiB")
 check("zones learned from node objects", "zone eu-1a" in q["kubernetes"], q["kubernetes"])
 t = [t for t in I["shop/audit/worker"]["traffic"] if t["tx_bytes"] > 1 << 20]
 check("a node that joined later is placed without a restart", [x["class"] for x in t] == ["cross-az"], str([(x["class"], x["top_peer"]) for x in t]))

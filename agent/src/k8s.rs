@@ -155,6 +155,13 @@ impl Cluster {
         Some(Ok(zones(&nodes, self.zone.as_deref())))
     }
 
+    /// Whether we already asked about this address. Until then its traffic has no
+    /// price only because we have not looked.
+    pub fn asked_about(&self, ip: IpAddr) -> bool {
+        // Without a zone of our own no address can be placed, now or later.
+        self.strangers.contains_key(&ip) || (self.listed.is_some() && self.zone.is_none())
+    }
+
     /// Ranges of the nodes that these unplaced addresses belong to.
     pub fn locate(&mut self, addresses: impl Iterator<Item = IpAddr>) -> Result<Zones> {
         self.strangers.retain(|_, t| t.elapsed() < STRANGER);
