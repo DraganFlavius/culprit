@@ -180,6 +180,7 @@ pub struct Report {
     pub workloads: Vec<WorkloadReport>,
 }
 
+#[derive(Clone)]
 pub struct Window {
     pub unix_time: u64,
     pub seconds: f64,
@@ -208,6 +209,13 @@ pub const NOTABLE_BYTES: u64 = 1 << 20;
 pub type Known = HashMap<String, WorkloadReport>;
 
 pub fn analyze(cfg: &Config, win: &Window, workloads: &[Workload], known: &Known) -> Report {
+    // No more CPU can be used than there is. If it looks so, by some milliseconds
+    // between the clock and the counters, the window was that much longer.
+    let busy: f64 = workloads.iter().map(|w| w.cpu_seconds).sum();
+    let win = &Window {
+        seconds: win.seconds.max(busy / win.vcpus as f64),
+        ..win.clone()
+    };
     let node = cfg.node.hourly_usd * HOURS_PER_MONTH;
     let gib = cfg.node.memory_usd_per_gib_hour * HOURS_PER_MONTH;
     let memory = win.memory_gib * gib;
@@ -229,7 +237,7 @@ pub fn analyze(cfg: &Config, win: &Window, workloads: &[Workload], known: &Known
     out.sort_by(|a, b| b.usd_month.total_cmp(&a.usd_month));
 
     let agent_cores = win.agent_cpu_seconds / win.seconds;
-    let used: f64 = workloads.iter().map(|w| w.cpu_seconds).sum::<f64>() / win.seconds;
+    let used = busy / win.seconds;
     let idle = (win.vcpus as f64 - used).max(0.0);
     let used_gib: f64 = workloads.iter().map(|w| w.memory_gib).sum();
     // The kernel's own memory belongs to nobody, so it counts as idle.
@@ -958,9 +966,12 @@ mod tests {
 
     #[test]
     fn workloads_plus_idle_equal_the_node_price() {
-        let r = run(workload(60.0, &[("a", 100)]), None);
-        let cpu: f64 = r.workloads.iter().map(|w| w.cpu_usd_month).sum();
-        assert!((cpu + r.idle_usd_month - r.node_usd_month).abs() < 1e-9);
+        // 200 are all there is in this window; the last one is a clock that is off.
+        for used in [60.0, 200.0, 201.0] {
+            let r = run(workload(used, &[("a", 100)]), None);
+            let cpu: f64 = r.workloads.iter().map(|w| w.cpu_usd_month).sum();
+            assert!((cpu + r.idle_usd_month - r.node_usd_month).abs() < 1e-9);
+        }
     }
 
     #[test]

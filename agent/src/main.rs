@@ -112,7 +112,6 @@ struct Engine {
     dropped: [u64; DROP_NAMES.len()],
     note: Option<String>,
     /// Up to when everything has been read from the kernel.
-    read_until: Instant,
     /// Of the node.
     memory_gib: f64,
     heartbeat: Heartbeat,
@@ -167,7 +166,6 @@ impl Engine {
             vcpus,
             dropped,
             note,
-            read_until: Instant::now(),
             memory_gib,
             heartbeat: Heartbeat::none(),
         })
@@ -214,7 +212,7 @@ impl Engine {
     fn window(&mut self, length: Duration, known: &Known, export_lost: u64) -> Result<Report> {
         // Counting never stops, so a window begins where the last one was read,
         // not after the report, the export and the API calls in between.
-        let started = std::mem::replace(&mut self.read_until, Instant::now());
+        let started = self.collector.read_at();
         let deadline = Instant::now() + length;
         let mut tick = Instant::now() + TICK;
         while Instant::now() < deadline && !STOP.load(Ordering::Relaxed) {
@@ -230,8 +228,7 @@ impl Engine {
             }
         }
         self.collector.flush(&mut self.probes, &self.cfg)?;
-        self.read_until = Instant::now();
-        let seconds = (self.read_until - started).as_secs_f64();
+        let seconds = (self.collector.read_at() - started).as_secs_f64();
         let mut workloads = self.collector.take_window(&self.cfg);
         if let Err(e) = self.learn_nodes(&mut workloads) {
             self.note = Some(format!("new nodes may be missing: {e:#}"));
