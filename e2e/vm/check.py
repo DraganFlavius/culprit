@@ -51,6 +51,9 @@ if busy["verdict"] != "normal":
         w = workload(r, "shop/search-api")
         rates = {k: round(w[k]) for k in ("sent_per_second", "received_per_second")}
         print("     ", when, rates, [(f["name"], round(f["usd_month"] / w["cpu_usd_month"], 2), round(f["error"], 2)) for f in w["functions"]])
+for r, when, seen in ((inc, "incident", True), (late, "agent started after the attacker", False)):
+    why = " ".join(x for k in workload(r, "shop/web-frontend")["risks"] for x in k["reasons"])
+    check(f"{when}: the token it read {'is' if seen else 'cannot be'} seen", ("serviceaccount/token" in why) == seen, why)
 check("the guilty function is named", "verify_token" in workload(inc, "shop/checkout-api")["explanation"])
 sig = workload(report("signals"), "shop/image-resizer")
 why = " ".join(x for k in sig["risks"] for x in k["reasons"])

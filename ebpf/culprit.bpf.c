@@ -70,6 +70,9 @@ struct msghdr___cr {
 struct linux_binprm___cr {
 	const char *filename;
 };
+struct filename___cr {
+	const char *name;
+};
 
 union nf_inet_addr {
 	__u32 all[4];
@@ -832,14 +835,7 @@ int BPF_PROG(cr_exec, struct task_struct___cr *task, int old_pid, struct linux_b
 	return 0;
 }
 
-struct openat_ctx {
-	__u64 common;
-	__u64 nr;
-	__u64 dfd;
-	const char *filename;
-};
-
-static __always_inline void sensitive_open(struct openat_ctx *ctx)
+static __always_inline void sensitive_open(struct filename___cr *name)
 {
 	__u32 zero = 0;
 	struct Signal *s;
@@ -849,7 +845,7 @@ static __always_inline void sensitive_open(struct openat_ctx *ctx)
 		return;
 	// The key is the whole buffer, so it must be zeroed past the NUL.
 	__builtin_memset(p, 0, sizeof(*p));
-	if (bpf_probe_read_user_str(p, sizeof(*p), ctx->filename) <= 0)
+	if (bpf_probe_read_kernel_str(p, sizeof(*p), BPF_CORE_READ(name, name)) <= 0)
 		return;
 	if (p->b[0] != '/' || !bpf_map_lookup_elem(&SENSITIVE, p))
 		return;
@@ -860,12 +856,16 @@ static __always_inline void sensitive_open(struct openat_ctx *ctx)
 	bpf_ringbuf_submit(s, 0);
 }
 
-SEC("tracepoint/syscalls/sys_enter_openat")
-int cr_open(struct openat_ctx *ctx)
+// Every way to open a file by name ends here, with the kernel's own copy of the
+// name. At the entry of the system call the name is still in the caller's memory,
+// where a page that was never touched cannot be read, and another thread can
+// change it. The function is do_file_open since Linux 7.0.
+SEC("fentry/do_filp_open")
+int BPF_PROG(cr_open, int dfd, struct filename___cr *name)
 {
 	__u64 t = clock_in();
 
-	sensitive_open(ctx);
+	sensitive_open(name);
 	return clock_out(t);
 }
 

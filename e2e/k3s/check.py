@@ -31,6 +31,8 @@ said = {(t["workload"], t["to"]) for t in told}
 # Other services of this machine have their own life: this script runs in one.
 in_pods = {s for s in said if s[0].split("/")[0] in ("shop", "kube-system", "culprit", "default")}
 check("the attacker is found in its pod", ("shop/web/web", "suspicious_process") in said)
+why = " ".join(x for r in named["shop/web/web"]["risks"] for x in r["reasons"])
+check("with all that it did", "serviceaccount/token" in why and "mining-pool" in why, why)
 check("the bad release is found", ("shop/checkout/api", "code_regression") in said)
 check("and the function named", any("verify_token" in t["explanation"] for t in told if t["workload"] == "shop/checkout/api"))
 check("nobody else is accused", in_pods <= {("shop/web/web", "suspicious_process"), ("shop/checkout/api", "code_regression")})
