@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    collect::{Hits, Process, Workload, GIB, POD_RUNTIME},
+    collect::{is_runtime, Hits, Process, Workload, GIB},
     config::{Config, UNKNOWN},
     governor::{Level, Overhead},
 };
@@ -18,6 +18,9 @@ pub const NOT_SAMPLED: &str = "[not sampled]";
 const MIN_DELTA_USD_MONTH: f64 = 0.50;
 const REGRESSION: f64 = 0.40;
 pub const SUSPICIOUS: u32 = 60;
+/// runc before 1.2 runs from a copy of itself in memory, so that no container can
+/// overwrite the original (CVE-2019-5736).
+const RUNC_COPY: &str = "/memfd:runc_cloned:";
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -349,7 +352,7 @@ fn one(
             if cfg.risk.trusts(&w.name) {
                 return None;
             }
-            let (score, reasons) = score(cfg, p, c, base);
+            let (score, reasons) = score(cfg, p, c, base, is_runtime(&w.name));
             (score > 0).then(|| ProcessRisk {
                 pid: *pid,
                 exe: p.exe.clone(),
@@ -390,7 +393,7 @@ fn one(
     // The runtime's helpers get busy in every rollout. That is not the team's
     // code, so only an attack counts there.
     let cost = !matches!(verdict, Verdict::Normal | Verdict::SuspiciousProcess);
-    if cost && w.name.ends_with(POD_RUNTIME) {
+    if cost && is_runtime(&w.name) {
         verdict = Verdict::Normal;
         explanation = format!("container runtime at work: {explanation}");
     }
@@ -518,6 +521,7 @@ fn score(
     p: &Process,
     cores: f64,
     base: Option<&WorkloadReport>,
+    runtime: bool,
 ) -> (u32, Vec<String>) {
     let mut s = 0;
     let mut why = Vec::new();
@@ -525,7 +529,9 @@ fn score(
         s += points;
         why.push(reason);
     };
-    if p.exe.starts_with("/memfd:") {
+    if runtime && p.exe.starts_with(RUNC_COPY) {
+        // Expected there, and only there. Everything else about it still counts.
+    } else if p.exe.starts_with("/memfd:") {
         add(50, "runs from memory, no file on disk".into());
     } else if let Some(d) = cfg
         .risk
@@ -873,6 +879,31 @@ mod tests {
         w.processes.get_mut(&7).unwrap().bpf_loads = 1;
         let hit = run(w, Some(&base));
         assert_eq!(hit.workloads[0].verdict, Verdict::SuspiciousProcess);
+    }
+
+    #[test]
+    fn starting_a_container_is_no_attack_but_its_disguise_works_nowhere_else() {
+        let judged = |name: &str, bpf_loads| {
+            let named = |mut w: Workload| {
+                w.name = name.into();
+                w
+            };
+            let base = run(named(workload(1.0, &[("main", 5)])), None);
+            let mut w = named(workload(40.0, &[("main", 200)]));
+            let p = w.processes.get_mut(&7).unwrap();
+            p.exe = "/memfd:runc_cloned:/proc/self/exe (deleted)".into();
+            (p.fresh, p.bpf_loads) = (true, bpf_loads);
+            run(w, Some(&base)).workloads[0].verdict
+        };
+        for service in ["containerd", "docker", "crio", "k3s-agent"] {
+            let name = format!("system.slice/{service}.service");
+            assert_eq!(judged(&name, 0), Verdict::Normal, "{service}");
+        }
+        assert_eq!(judged("shop/checkout/(pod)", 0), Verdict::Normal);
+        let attack = Verdict::SuspiciousProcess;
+        assert_eq!(judged("system.slice/containerd.service", 1), attack);
+        assert_eq!(judged("shop/checkout/api", 0), attack);
+        assert_eq!(judged("system.slice/not-containerd.service", 0), attack);
     }
 
     #[test]

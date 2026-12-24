@@ -55,6 +55,6 @@ flowchart LR
 
 **Read symbols in a process of its own.** The library that reads symbols and DWARF maps files into memory and trusts the sizes they state. A file cut short at the wrong moment, or 16 KB that claim to unpack to 32 TB, end the process that reads them. So a helper without any rights reads them. It gets open files, not paths, and when one ends it, only that file has fewer details.
 
-**Alarm rarely.** A cost change must last three windows, so a rollout or a cron job alarms nobody. An attack is reported at once. Work done by the container runtime itself is never called a regression.
+**Alarm rarely.** A cost change must last three windows, so a rollout or a cron job alarms nobody. An attack is reported at once. Work done by the container runtime itself is never called a regression, and what every container start does (runc in memory, a filter for devices) is no attack.
 
 **Lose nothing silently.** A failed map insert is counted and shown. Exports go to disk first, survive an outage of the database, and are sent before the agent exits.

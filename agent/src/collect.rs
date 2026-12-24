@@ -96,7 +96,26 @@ pub struct Collector {
 }
 
 /// A pod's own cgroup, outside its containers: the container runtime's helpers.
-pub const POD_RUNTIME: &str = "(pod)";
+const POD_RUNTIME: &str = "(pod)";
+
+/// Whether a workload is what starts containers, not a container.
+pub fn is_runtime(workload: &str) -> bool {
+    const SERVICES: [&str; 10] = [
+        "containerd",
+        "docker",
+        "crio",
+        "cri-docker",
+        "kubelet",
+        "k3s",
+        "k3s-agent",
+        "rke2-server",
+        "rke2-agent",
+        "k0sworker",
+    ];
+    let last = workload.rsplit('/').next().unwrap_or(workload);
+    let service = |s: &str| SERVICES.contains(&s) && !workload.starts_with("kubepods");
+    last == POD_RUNTIME || last.strip_suffix(".service").is_some_and(service)
+}
 
 impl Collector {
     pub fn new(cluster: Option<Cluster>, java_names: bool) -> Self {

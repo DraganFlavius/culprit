@@ -73,7 +73,7 @@ How it works, what each setting costs, and what to do when a name is missing: [d
 - Service resolution follows kernel NAT (kube-proxy iptables and nftables). IPVS is picked up from the connection table with a delay; Cilium's own load balancing is untested.
 - A node that joins later is recognised by the first traffic to one of its pods, within a minute; what was sent until then is listed as `unknown-zone`.
 - The baseline is an average of the learning period, so a strong daily rhythm can look like a regression. Learn over a full day where that matters.
-- Sensitive files are matched by absolute path, so a relative path or symlink evades that one signal.
+- Sensitive files are matched by absolute path, so a relative path or symlink evades that one signal. The type of a loaded eBPF program is read from the caller's memory, so a process that swaps it at the right moment evades that one.
 - An idle core still costs money: a cheaper function lowers the bill only when requests or node count go down.
 
 ## Open core

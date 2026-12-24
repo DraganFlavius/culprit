@@ -59,6 +59,9 @@ records = [r for b in lines("otel/logs.jsonl") for res in b["resourceLogs"] for 
 found = [(attributes(r)["culprit.workload"], attributes(r)["culprit.verdict"], r["severityNumber"]) for r in records]
 check("OpenTelemetry: the regression arrives as a warning", (WORKLOAD, "code_regression", 13) in found, found)
 told = [json.loads(l) for l in (out / "agent.log").read_text().splitlines()]
+for t in told:
+    print("     ", t["workload"], t["from"], "->", t["to"], t["explanation"])
+check("starting containers is not an attack", not [t for t in told if t["to"] == "suspicious_process"])
 check("OpenTelemetry: every finding, once", sorted((t["workload"], t["to"]) for t in told) == sorted(f[:2] for f in found))
 
 prometheus = (out / "prometheus.txt").read_text()

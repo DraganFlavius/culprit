@@ -888,16 +888,25 @@ struct bpf_enter_ctx {
 	__u64 common;
 	__u64 nr;
 	__u64 cmd;
+	const __u32 *attr; // begins with the type of the program
 };
 
 SEC("tracepoint/syscalls/sys_enter_bpf")
 int cr_bpf(struct bpf_enter_ctx *ctx)
 {
+	__u32 tgid = bpf_get_current_pid_tgid() >> 32;
+	__u32 type = 0;
 	struct Signal *s;
 
 	if (ctx->cmd != BPF_PROG_LOAD)
 		return 0;
-	if (bpf_get_current_pid_tgid() >> 32 == AGENT_TGID)
+	// systemd limits services with such programs. Whoever controls it needs none.
+	if (tgid == AGENT_TGID || tgid == 1)
+		return 0;
+	// Container runtimes load one for every container. All that this type can do
+	// is to allow or refuse a device. If it cannot be read, the load is reported.
+	bpf_probe_read_user(&type, sizeof(type), ctx->attr);
+	if (type == BPF_PROG_TYPE_CGROUP_DEVICE)
 		return 0;
 	s = reserve(SIG_BPF_LOAD);
 	if (s)
