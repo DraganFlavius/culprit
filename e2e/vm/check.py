@@ -62,6 +62,10 @@ f = next(f for f in x["functions"] if "verify_token" in f["name"])
 share, real = f["usd_month"] / x["cpu_usd_month"], number(truth("exact-blocking", "checkout"), "verify_token_share")
 check("function share is within its stated error", abs(share - real) <= max(1.5 * f["error"] * share, 0.02), f"{share:.3f} vs {real:.3f}")
 
+m = workload(report("memory"), "shop/image-resizer")
+check("memory is what the program holds, for as long as it does", 0.25 * 0.70 <= m["memory_gib"] <= 0.25 * 1.05, f"{m['memory_gib']:.3f} GiB of 0.25, held for most of the window")
+check("more memory is reported as such", m["verdict"] == "memory_growth", m["explanation"])
+
 # 3. Kubernetes Services: the virtual address must never set the price.
 for phase in ("service-new", "service-old", "service-udp"):
     t = traffic(phase)
@@ -98,7 +102,7 @@ windows = len({r["time"] for r in rows})
 check("export survived the outage", int(re.search(r"refused=(\d+)", head)[1]) > 0 and windows >= 5, f"{windows} windows, {len(rows)} rows")
 hourly = float(re.search(r"^hourly_usd = ([\d.]+)", (pathlib.Path(__file__).parents[2] / "config/prices.example.toml").read_text(), re.M)[1])
 total = lambda rs, *fields: sum(r[f] for r in rs for f in fields)
-bill = {t: total([r for r in rows if r["time"] == t], "cpu_usd", "idle_usd") / (next(r["seconds"] for r in rows if r["time"] == t) / 3600 * hourly) for t in {r["time"] for r in rows}}
+bill = {t: total([r for r in rows if r["time"] == t], "cpu_usd", "memory_usd", "idle_usd") / (next(r["seconds"] for r in rows if r["time"] == t) / 3600 * hourly) for t in {r["time"] for r in rows}}
 check("every window adds up to the price of the node", all(abs(v - 1) < 1e-6 for v in bill.values()), f"{min(bill.values()):.9f} to {max(bill.values()):.9f}")
 named = [r for r in rows if not r["workload"].startswith("(culprit)") and not r["workload"].startswith("(small")]
 for field in ("cpu_usd", "net_usd"):

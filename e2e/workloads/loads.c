@@ -246,6 +246,11 @@ int main(int c, char **v)
 	if (!strcmp(role, "resizer")) duty(resize_image, 15, 100, secs);
 	else if (!strcmp(role, "frontend")) duty(render_page, 3, 100, secs);
 	else if (!strcmp(role, "sink")) sink();
+	else if (!strcmp(role, "hold")) { // so many MiB, really used
+		size_t n = (size_t)atoi(v[3]) << 20; char *p = malloc(n);
+		if (!p) return 1;
+		memset(p, 1, n); sleep(secs); sink_value = p[n - 1];
+	}
 	else if (!strcmp(role, "slow-sink")) slow_sink(9001);
 	else if (!strcmp(role, "nb-writer")) nb_writer(secs, v[3], atoi(v[4]));
 	else if (!strcmp(role, "udp")) udp(v[3], 9000);

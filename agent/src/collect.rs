@@ -10,6 +10,7 @@ use std::{
     net::{IpAddr, Ipv4Addr},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 use anyhow::Result;
@@ -23,6 +24,8 @@ use crate::{
     probes::{cgroup_root, Probes, SignalKind},
     symbols::{Function, Registers, Snapshot, Symbols},
 };
+
+pub const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
 /// `weight` compensates for skipped samples; `seen` is what the error depends on.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -56,6 +59,8 @@ pub struct Workload {
     pub name: String,
     pub pods: BTreeSet<String>,
     pub cpu_seconds: f64,
+    /// Average over the window, without file cache the kernel can take back.
+    pub memory_gib: f64,
     pub samples: u64,
     pub processes: BTreeMap<u32, Process>,
     /// class -> (tx, rx) bytes
@@ -80,6 +85,8 @@ struct Evidence {
 pub struct Collector {
     cgroups: HashMap<u64, PathBuf>,
     cpu_last: HashMap<u64, u64>,
+    memory_at: Instant,
+    memory_seconds: f64,
     window: HashMap<u64, Workload>,
     evidence: HashMap<u32, Evidence>,
     symbols: Symbols,
@@ -94,6 +101,8 @@ impl Collector {
         let mut c = Self {
             cgroups: HashMap::new(),
             cpu_last: HashMap::new(),
+            memory_at: Instant::now(),
+            memory_seconds: 0.0,
             window: HashMap::new(),
             evidence: HashMap::new(),
             symbols: Symbols::new(java_names),
@@ -265,10 +274,12 @@ impl Collector {
         }
         self.scan_cgroups();
         self.account_cpu();
+        if cfg.node.memory_usd_per_gib_hour > 0.0 {
+            self.account_memory();
+        }
         Ok(())
     }
 
-    /// cpu.stat is hierarchical: subtract children so nothing counts twice.
     fn account_cpu(&mut self) {
         let mut spent: HashMap<&Path, u64> = HashMap::new();
         let mut now = HashMap::new();
@@ -279,21 +290,27 @@ impl Collector {
                 now.insert(*id, total);
             }
         }
-        let mut children: HashMap<&Path, u64> = HashMap::new();
-        for (path, usec) in &spent {
-            if let Some(parent) = path.parent() {
-                *children.entry(parent).or_default() += usec;
-            }
-        }
-        for (id, path) in &self.cgroups {
-            let own = spent.get(path.as_path()).map_or(0, |s| {
-                s.saturating_sub(children.get(path.as_path()).copied().unwrap_or(0))
-            });
-            if own > 0 {
-                self.window.entry(*id).or_default().cpu_seconds += own as f64 / 1e6;
-            }
+        for (id, usec) in own(&self.cgroups, &spent) {
+            self.window.entry(id).or_default().cpu_seconds += usec as f64 / 1e6;
         }
         self.cpu_last = now;
+    }
+
+    /// Looks at every visit and weighs by the time since the last one, so what came
+    /// or went in between counts for as long as it was there.
+    fn account_memory(&mut self) {
+        let seconds = self.memory_at.elapsed().as_secs_f64();
+        self.memory_at = Instant::now();
+        self.memory_seconds += seconds;
+        let used: HashMap<&Path, u64> = self
+            .cgroups
+            .values()
+            .filter_map(|p| Some((p.as_path(), working_set(p)?)))
+            .collect();
+        for (id, bytes) in own(&self.cgroups, &used) {
+            // GiB-seconds until the window closes.
+            self.window.entry(id).or_default().memory_gib += bytes as f64 / GIB * seconds;
+        }
     }
 
     /// Closes the window: names the workloads, attaches evidence, merges replicas.
@@ -314,7 +331,9 @@ impl Collector {
             c.refresh(false);
         }
         let mut merged: BTreeMap<String, Workload> = BTreeMap::new();
-        for (id, w) in std::mem::take(&mut self.window) {
+        let seconds = std::mem::take(&mut self.memory_seconds).max(f64::MIN_POSITIVE);
+        for (id, mut w) in std::mem::take(&mut self.window) {
+            w.memory_gib /= seconds;
             let (name, pod) = self.name(id);
             let m = merged.entry(name.clone()).or_insert_with(|| Workload {
                 name,
@@ -399,6 +418,7 @@ impl Collector {
 
 fn merge(into: &mut Workload, w: Workload) {
     into.cpu_seconds += w.cpu_seconds;
+    into.memory_gib += w.memory_gib;
     into.samples += w.samples;
     into.processes.extend(w.processes); // pids are unique on a node
     for (c, (tx, rx)) in w.traffic {
@@ -459,6 +479,42 @@ fn usage_usec(cgroup: &Path) -> Option<u64> {
         .ok()
 }
 
+/// Memory a cgroup and its children really need, as the kubelet counts it: file
+/// cache that was not used lately can go at any time and costs nobody anything.
+fn working_set(cgroup: &Path) -> Option<u64> {
+    let used: u64 = fs::read_to_string(cgroup.join("memory.current"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    let stat = fs::read_to_string(cgroup.join("memory.stat")).ok()?;
+    let cache = stat
+        .lines()
+        .find_map(|l| l.strip_prefix("inactive_file "))
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or(0);
+    Some(used.saturating_sub(cache))
+}
+
+/// Accounting in cgroups is hierarchical: takes out the children, so that nothing
+/// counts twice.
+fn own(cgroups: &HashMap<u64, PathBuf>, total: &HashMap<&Path, u64>) -> Vec<(u64, u64)> {
+    let mut children: HashMap<&Path, u64> = HashMap::new();
+    for (path, n) in total {
+        if let Some(parent) = path.parent() {
+            *children.entry(parent).or_default() += n;
+        }
+    }
+    cgroups
+        .iter()
+        .filter_map(|(id, path)| {
+            let below = children.get(path.as_path()).copied().unwrap_or(0);
+            let own = total.get(path.as_path())?.saturating_sub(below);
+            (own > 0).then_some((*id, own))
+        })
+        .collect()
+}
+
 fn exe_of(tgid: u32) -> String {
     fs::read_link(format!("/proc/{tgid}/exe"))
         .map(|p| p.to_string_lossy().into_owned())
@@ -474,6 +530,17 @@ mod tests {
             "[node]\nhourly_usd=0.1\nlabel='x'\n[internet]\ntx_usd_per_gb=0.09\nrx_usd_per_gb=0.0",
         )
         .unwrap()
+    }
+
+    #[test]
+    fn what_children_use_is_not_counted_again() {
+        let p = |s: &str| PathBuf::from(s);
+        let cgroups = HashMap::from([(1, p("/c")), (2, p("/c/pod")), (3, p("/c/pod/a"))]);
+        let paths = [(p("/c"), 100), (p("/c/pod"), 90), (p("/c/pod/a"), 90)];
+        let total = paths.iter().map(|(p, n)| (p.as_path(), *n)).collect();
+        let mut v = own(&cgroups, &total);
+        v.sort_unstable();
+        assert_eq!(v, [(1, 10), (3, 90)]);
     }
 
     #[test]

@@ -213,6 +213,17 @@ pub fn usage() -> libc::rusage {
     }
 }
 
+/// Memory this process holds now.
+pub fn resident_gib() -> f64 {
+    let pages = std::fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|s| s.split(' ').nth(1)?.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    // SAFETY: only asks the C library for a number.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as f64;
+    pages * page / crate::collect::GIB
+}
+
 fn own_cpu_seconds() -> f64 {
     let u = usage();
     let s = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;

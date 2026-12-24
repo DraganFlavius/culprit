@@ -45,6 +45,10 @@ pub struct Config {
 pub struct Node {
     /// What this node really costs per hour (spot, savings plan or on-demand).
     pub hourly_usd: f64,
+    /// The part of `hourly_usd` that pays for one GiB of memory. Zero: CPU stands
+    /// for the whole price.
+    #[serde(default)]
+    pub memory_usd_per_gib_hour: f64,
     pub label: String,
     /// Copied to every exported row. The zone is learned from Kubernetes.
     #[serde(default)]
@@ -192,6 +196,7 @@ impl Config {
             c.internet.tx_usd_per_gb,
             c.internet.rx_usd_per_gb,
             c.node.hourly_usd,
+            c.node.memory_usd_per_gib_hour,
         ];
         rates.extend(
             c.declared

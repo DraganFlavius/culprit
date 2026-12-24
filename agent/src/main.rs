@@ -35,7 +35,7 @@ use baseline::{write_atomic, Baseline};
 use collect::{Collector, Workload};
 use config::Config;
 use governor::{Governor, Level};
-use probes::{Probes, DROP_NAMES};
+use probes::{cgroup_root, Probes, DROP_NAMES};
 
 const USAGE: &str = "\
 culprit report --prices FILE [--seconds 60] [--baseline report.json] [--out DIR]
@@ -109,10 +109,26 @@ struct Engine {
     note: Option<String>,
     /// Up to when everything has been read from the kernel.
     read_until: Instant,
+    /// Of the node.
+    memory_gib: f64,
 }
 
 impl Engine {
     fn start(mut cfg: Config) -> Result<Self> {
+        let memory_gib = node_memory_gib()?;
+        anyhow::ensure!(
+            cfg.node.memory_usd_per_gib_hour * memory_gib < cfg.node.hourly_usd,
+            "node.memory_usd_per_gib_hour is too high: {memory_gib:.1} GiB would cost more than the whole node"
+        );
+        if cfg.node.memory_usd_per_gib_hour > 0.0 {
+            // Better no answer than memory that seems to belong to nobody.
+            let on = fs::read_to_string(cgroup_root().join("cgroup.controllers"))
+                .is_ok_and(|c| c.split_whitespace().any(|c| c == "memory"));
+            anyhow::ensure!(
+                on,
+                "memory has a price, but this node's cgroups do not account for memory"
+            );
+        }
         let mut note = None;
         let cluster = match k8s::Cluster::connect() {
             None => None,
@@ -147,6 +163,7 @@ impl Engine {
             dropped,
             note,
             read_until: Instant::now(),
+            memory_gib,
         })
     }
 
@@ -235,7 +252,9 @@ impl Engine {
             vcpus: self.vcpus,
             hz: self.cfg.agent.hz,
             agent_cpu_seconds,
+            agent_memory_gib: governor::resident_gib(),
             agent_tgid: std::process::id(),
+            memory_gib: self.memory_gib,
             quality: Quality {
                 overhead,
                 nat: self.probes.nat_status.clone(),
@@ -247,6 +266,21 @@ impl Engine {
         };
         Ok(analyze(&self.cfg, &win, &workloads, known))
     }
+}
+
+fn node_memory_gib() -> Result<f64> {
+    let info = fs::read_to_string("/proc/meminfo").context("read /proc/meminfo")?;
+    let kib: f64 = info
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("MemTotal:")?
+                .strip_suffix("kB")?
+                .trim()
+                .parse()
+                .ok()
+        })
+        .context("no MemTotal in /proc/meminfo")?;
+    Ok(kib / 1024.0 / 1024.0)
 }
 
 /// Address ranges of nodes with the price classes the operator chose for them.

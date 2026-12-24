@@ -2,8 +2,8 @@
 -- the window really cost, so they can be summed. *_usd_month are rates: never sum them.
 CREATE DATABASE IF NOT EXISTS culprit;
 
--- One row per workload and window. cpu_usd + idle_usd over all rows of a window is
--- the price of the node: "(culprit)" is the agent, "(small workloads)" the rest.
+-- One row per workload and window. cpu_usd + memory_usd + idle_usd over all rows of a
+-- window is the price of the node: "(culprit)" is the agent, "(small workloads)" the rest.
 CREATE TABLE IF NOT EXISTS culprit.windows
 (
     time               DateTime,
@@ -18,7 +18,9 @@ CREATE TABLE IF NOT EXISTS culprit.windows
     seconds            Float64,
     cpu_seconds        Float64,
     cpu_usd            Float64,                       -- cores it used, at the node's price
-    idle_usd           Float64,                       -- its share of the cores nobody used
+    memory_gib         Float64,                       -- average over the window
+    memory_usd         Float64,
+    idle_usd           Float64,                       -- its share of the cores and memory nobody used
     net_usd            Float64,
     traffic_usd        Map(LowCardinality(String), Float64),  -- by class: ['cross-az'], ['internet']
     traffic_bytes      Map(LowCardinality(String), UInt64),
@@ -68,9 +70,10 @@ SELECT
     cluster,
     workload,
     sum(cpu_usd)          AS cpu_usd,
+    sum(memory_usd)       AS memory_usd,
     sum(idle_usd)         AS idle_usd,
     sumMap(traffic_usd)   AS traffic_usd,
-    sum(w.cpu_usd + w.idle_usd + w.net_usd) AS total_usd,
+    sum(w.cpu_usd + w.memory_usd + w.idle_usd + w.net_usd) AS total_usd,
     max(risk_score)       AS risk_score,
     argMax(top_function, w.cpu_usd + w.net_usd) AS top_function
 FROM culprit.windows AS w

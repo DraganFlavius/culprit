@@ -18,6 +18,7 @@ fn label(v: Verdict) -> (&'static str, &'static str, &'static str) {
         Verdict::SuspiciousProcess => ("crit", "▲", "Attack suspected"),
         Verdict::CodeRegression => ("warn", "◆", "Code regression"),
         Verdict::CostlyTraffic => ("warn", "⇄", "Costly traffic"),
+        Verdict::MemoryGrowth => ("warn", "▤", "Memory growth"),
         Verdict::Normal => ("good", "✓", "Normal"),
     }
 }
@@ -108,6 +109,9 @@ pub fn text(r: &Report) -> String {
             w.usd_month,
             plain(&w.explanation)
         );
+        if let Some(m) = memory(w) {
+            let _ = writeln!(o, "    mem {m}");
+        }
         for f in notable(w).take(4) {
             let _ = writeln!(
                 o,
@@ -145,13 +149,37 @@ pub fn text(r: &Report) -> String {
     }
     let _ = writeln!(
         o,
-        "\nIdle: {:.2} of {} cores, ${:.2}/month. Agent: ${:.2}/month.",
-        r.idle_cores, r.vcpus, r.idle_usd_month, r.agent_usd_month
+        "\nIdle: {}, ${:.2}/month. Agent: ${:.2}/month.",
+        idle(r),
+        r.idle_usd_month,
+        r.agent_usd_month
     );
     for (name, value) in quality(r) {
         let _ = writeln!(o, "{name}: {}", plain(&value));
     }
     o
+}
+
+/// "1.20 GiB on average", when memory has a price.
+fn memory(w: &WorkloadReport) -> Option<String> {
+    (w.memory_usd_month >= 0.005).then(|| {
+        format!(
+            "${:.2}  {:.2} GiB on average",
+            w.memory_usd_month, w.memory_gib
+        )
+    })
+}
+
+fn idle(r: &Report) -> String {
+    let cores = format!("{:.2} of {} cores", r.idle_cores, r.vcpus);
+    if r.memory_usd_month > 0.0 {
+        format!(
+            "{cores} and {:.1} of {:.1} GiB",
+            r.idle_memory_gib, r.memory_gib
+        )
+    } else {
+        cores
+    }
 }
 
 /// Functions worth a line, by CPU and network together.
@@ -241,8 +269,8 @@ fn quality(r: &Report) -> Vec<(&'static str, String)> {
 }
 
 const CSS: &str = "\
-:root{color-scheme:light dark;--bg:#f5f5f3;--card:#fff;--ink:#191919;--dim:#5f5f5f;--line:#e2e2df;--cpu:#257de0;--net:#f47230;--was:#b9b9b4;--crit:#dc3c3d;--warn:#fbb315;--good:#0aac23}
-@media(prefers-color-scheme:dark){:root{--bg:#111;--card:#191919;--ink:#efefef;--dim:#9c9c9c;--line:#303030;--cpu:#338ced;--net:#e76624;--was:#5c5c5c}}
+:root{color-scheme:light dark;--bg:#f5f5f3;--card:#fff;--ink:#191919;--dim:#5f5f5f;--line:#e2e2df;--cpu:#257de0;--net:#f47230;--mem:#00b894;--was:#b9b9b4;--crit:#dc3c3d;--warn:#fbb315;--good:#0aac23}
+@media(prefers-color-scheme:dark){:root{--bg:#111;--card:#191919;--ink:#efefef;--dim:#9c9c9c;--line:#303030;--cpu:#338ced;--net:#e76624;--mem:#00a888;--was:#5c5c5c}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
 main{max-width:760px;margin:0 auto;padding:28px 16px 48px}
 h1{font-size:1.6rem;line-height:1.25;margin:0 0 8px;text-wrap:balance}h2{font-size:1.05rem;margin:0;overflow-wrap:anywhere}
@@ -289,8 +317,14 @@ pub fn html(r: &Report) -> String {
          <div><b>${:.2}</b><span class=\"small dim\">network on top</span></div></div>",
         r.node_usd_month, r.idle_usd_month, r.net_usd_month
     );
-    o.push_str(
-        "<p class=\"key small dim\"><span><i style=\"background:var(--cpu)\"></i>CPU</span>\
+    let memory_key = if r.memory_usd_month > 0.0 {
+        "<span><i style=\"background:var(--mem)\"></i>Memory</span>"
+    } else {
+        ""
+    };
+    let _ = write!(
+        o,
+        "<p class=\"key small dim\"><span><i style=\"background:var(--cpu)\"></i>CPU</span>{memory_key}\
          <span><i style=\"background:var(--net)\"></i>Network</span>\
          <span><i style=\"background:var(--was)\"></i>Baseline</span></p>",
     );
@@ -321,7 +355,7 @@ fn headline(r: &Report) -> String {
     let n = |v| r.workloads.iter().filter(|w| w.verdict == v).count();
     let (attacks, costs) = (
         n(Verdict::SuspiciousProcess),
-        n(Verdict::CodeRegression) + n(Verdict::CostlyTraffic),
+        n(Verdict::CodeRegression) + n(Verdict::CostlyTraffic) + n(Verdict::MemoryGrowth),
     );
     let s = |n: usize| if n == 1 { "" } else { "s" };
     match (attacks, costs) {
@@ -359,6 +393,7 @@ fn card(o: &mut String, w: &WorkloadReport, max: f64) {
     o.push_str("<span>Now</span><div class=\"bar\">");
     for (v, var, what) in [
         (w.cpu_usd_month, "cpu", "CPU"),
+        (w.memory_usd_month, "mem", "Memory"),
         (w.net_usd_month, "net", "Network"),
     ] {
         if v >= 0.005 {
@@ -379,6 +414,9 @@ fn card(o: &mut String, w: &WorkloadReport, max: f64) {
                 .map(|r| format!("<li>{}</li>", esc(r)))
                 .collect::<String>()
         );
+    }
+    if let Some(m) = memory(w) {
+        let _ = write!(o, "<p class=\"small dim\">Memory {m}.</p>");
     }
     o.push_str("<details><summary>Functions and traffic</summary><div class=\"scroll\"><table><tr><th>Function, per month</th><th class=\"n\">CPU</th><th class=\"n\">Network</th></tr>");
     for f in notable(w) {

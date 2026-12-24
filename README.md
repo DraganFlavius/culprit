@@ -42,6 +42,7 @@ It needs neither privileged mode nor `CAP_SYS_ADMIN`, and refuses to start witho
 | Number | Source | Accuracy |
 |---|---|---|
 | CPU per workload | cgroup v2 accounting | exact |
+| Memory per workload | cgroup v2, working set read every 5 s | average of what was read |
 | TCP bytes per workload and zone | what the kernel accepted, per socket | exact at socket level |
 | Zone of a Kubernetes Service | the pod that NAT chose, not the virtual address | exact |
 | CPU and network per function | samples split the exact totals | sampled, error shown |
@@ -66,7 +67,7 @@ How it works, what each setting costs, and what to do when a name is missing: [d
 
 - Tested end to end on x86_64 with stock Ubuntu kernels 5.15 and 6.8. On ARM, CI checks the cost per function of real programs on Linux 7.0, but not the incident scenarios. Needs 5.15 or later with BTF and cgroup v2; on ARM, 6.0 or later.
 - Ruby and PHP code is not split into functions yet, and Node, Python and .NET need the setting above. The cost per workload is exact in every language.
-- CPU stands for the whole price of a node; memory is not priced separately, so memory-heavy workloads look too cheap.
+- Memory is priced per workload, not per function, and only when your price sheet says what a GiB costs. Without that, CPU stands for the whole price of a node.
 - NAT gateways, load balancers and the import of cloud invoices are not modelled.
 - Bytes exclude TCP/IP headers and retransmits. Received UDP is not counted. A socket's last bytes, up to 64 KiB, are reported when it next moves data or closes: late, not lost.
 - Service resolution follows kernel NAT (kube-proxy iptables and nftables). IPVS is picked up from the connection table with a delay; Cilium's own load balancing is untested.

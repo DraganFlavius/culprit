@@ -22,7 +22,7 @@ use reqwest::blocking::Client;
 use serde::Serialize;
 
 use crate::{
-    analyze::{Report, TrafficCost, Verdict, HOURS_PER_MONTH},
+    analyze::{Report, TrafficCost, Verdict, WorkloadReport, HOURS_PER_MONTH},
     baseline::write_atomic,
     config::{ClickHouse, UNKNOWN},
 };
@@ -40,6 +40,9 @@ struct Row<'a> {
     seconds: f64,
     cpu_seconds: f64,
     cpu_usd: f64,
+    /// Average over the window, without file cache that can go at any time.
+    memory_gib: f64,
+    memory_usd: f64,
     /// This workload's part of the capacity nobody used. With it, the rows of a
     /// window add up to the price of the node.
     idle_usd: f64,
@@ -98,15 +101,17 @@ fn window(r: &Report) -> f64 {
 fn windows(r: &Report, node: &str) -> Result<Vec<u8>> {
     let part = window(r);
     let level = serde_json::to_value(r.quality.overhead.level)?;
-    let used = r.workloads.iter().map(|w| w.cores).sum::<f64>() + r.agent_cores + r.small_cores;
-    // What a core really costs once the unused ones are paid for.
-    let loaded = if used > 0.0 {
-        r.node_usd_month / used
-    } else {
-        0.0
+    let sum = |of: fn(&WorkloadReport) -> f64| r.workloads.iter().map(of).sum::<f64>();
+    let cores = sum(|w| w.cores) + r.agent_cores + r.small_cores;
+    let gib = sum(|w| w.memory_gib) + r.agent_memory_gib + r.small_memory_gib;
+    // What a unit costs, and what each one in use pays for those nobody used.
+    let price = |usd: f64, all: f64, used: f64| {
+        let each = |n: f64| if n > 0.0 { usd / n } else { 0.0 };
+        (each(all), (each(used) - each(all)).max(0.0))
     };
-    let core = r.node_usd_month / r.vcpus as f64;
-    let row = |workload, cores: f64| Row {
+    let (core, core_idle) = price(r.node_usd_month - r.memory_usd_month, r.vcpus as f64, cores);
+    let (gib, gib_idle) = price(r.memory_usd_month, r.memory_gib, gib);
+    let row = |workload, cores: f64, memory_gib: f64| Row {
         time: r.unix_time,
         cluster: &r.cluster,
         zone: &r.zone,
@@ -116,12 +121,14 @@ fn windows(r: &Report, node: &str) -> Result<Vec<u8>> {
         seconds: r.seconds,
         cpu_seconds: cores * r.seconds,
         cpu_usd: cores * core * part,
-        idle_usd: cores * (loaded - core) * part,
+        memory_gib,
+        memory_usd: memory_gib * gib * part,
+        idle_usd: (cores * core_idle + memory_gib * gib_idle) * part,
         net_usd: 0.0,
         traffic_usd: BTreeMap::new(),
         traffic_bytes: BTreeMap::new(),
         unpriced_bytes: 0,
-        usd_month: cores * core,
+        usd_month: cores * core + memory_gib * gib,
         baseline_usd_month: None,
         verdict: Verdict::Normal,
         risk_score: 0,
@@ -150,10 +157,13 @@ fn windows(r: &Report, node: &str) -> Result<Vec<u8>> {
             explanation: &w.explanation,
             top_function: f.map_or("", |f| &f.name),
             top_location: f.and_then(|f| f.location.as_deref()).unwrap_or(""),
-            ..row(&w.name, w.cores)
+            ..row(&w.name, w.cores, w.memory_gib)
         }
     });
-    json_lines(listed.chain([row(AGENT, r.agent_cores), row(SMALL, r.small_cores)]))
+    json_lines(listed.chain([
+        row(AGENT, r.agent_cores, r.agent_memory_gib),
+        row(SMALL, r.small_cores, r.small_memory_gib),
+    ]))
 }
 
 fn functions(r: &Report, node: &str) -> Result<Vec<u8>> {
@@ -390,6 +400,25 @@ mod tests {
         assert!((sum(&rows, "cpu_usd") + sum(&rows, "idle_usd") - node).abs() < 1e-12);
         assert_eq!(rows.len(), 4); // two workloads, ourselves, the small ones
         assert_eq!(rows[0]["traffic_bytes"]["cross-az"], 11);
+    }
+
+    #[test]
+    fn memory_takes_its_part_of_the_price_and_leaves_the_sum_alone() {
+        let mut r = report();
+        (r.memory_gib, r.memory_usd_month) = (8.0, 20.0);
+        (r.agent_memory_gib, r.small_memory_gib) = (0.05, 0.2);
+        r.workloads[0].memory_gib = 3.0;
+        let rows = parse(&windows(&r, "n").unwrap());
+        let hours = 60.0 / 3600.0;
+        let node = 80.0 / 730.0 * hours;
+        let all: f64 = ["cpu_usd", "memory_usd", "idle_usd"]
+            .iter()
+            .map(|f| sum(&rows, f))
+            .sum();
+        assert!((all - node).abs() < 1e-12, "{all} vs {node}");
+        let expected = 3.0 / 8.0 * 20.0 / 730.0 * hours;
+        assert!((rows[0]["memory_usd"].as_f64().unwrap() - expected).abs() < 1e-12);
+        assert_eq!(rows[1]["memory_usd"], 0.0);
     }
 
     #[test]

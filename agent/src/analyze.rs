@@ -6,12 +6,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    collect::{Hits, Process, Workload, POD_RUNTIME},
+    collect::{Hits, Process, Workload, GIB, POD_RUNTIME},
     config::{Config, UNKNOWN},
     governor::{Level, Overhead},
 };
 
-const GB: f64 = 1024.0 * 1024.0 * 1024.0;
 pub const HOURS_PER_MONTH: f64 = 730.0;
 /// CPU or traffic too small for a single sample.
 pub const NOT_SAMPLED: &str = "[not sampled]";
@@ -26,6 +25,7 @@ pub enum Verdict {
     Normal,
     CodeRegression,
     CostlyTraffic,
+    MemoryGrowth,
     SuspiciousProcess,
 }
 
@@ -84,6 +84,11 @@ pub struct WorkloadReport {
     pub pods: BTreeSet<String>,
     pub cores: f64,
     pub cpu_usd_month: f64,
+    /// Average use, and its dollars. Zero when the price sheet has no price for it.
+    #[serde(default)]
+    pub memory_gib: f64,
+    #[serde(default)]
+    pub memory_usd_month: f64,
     pub net_usd_month: f64,
     /// Bytes were counted, not estimated. Only then may traffic be compared.
     #[serde(default = "yes")]
@@ -127,15 +132,26 @@ pub struct Report {
     pub zone: String,
     pub node_usd_month: f64,
     pub vcpus: usize,
+    /// Memory of the node, and the part of its price that pays for it.
+    #[serde(default)]
+    pub memory_gib: f64,
+    #[serde(default)]
+    pub memory_usd_month: f64,
     pub seconds: f64,
     pub hz: u64,
     pub idle_cores: f64,
+    #[serde(default)]
+    pub idle_memory_gib: f64,
     pub idle_usd_month: f64,
     pub agent_cores: f64,
+    #[serde(default)]
+    pub agent_memory_gib: f64,
     pub agent_usd_month: f64,
     /// Workloads too small to list, together.
     #[serde(default)]
     pub small_cores: f64,
+    #[serde(default)]
+    pub small_memory_gib: f64,
     pub net_usd_month: f64,
     #[serde(default)]
     pub quality: Quality,
@@ -148,8 +164,18 @@ pub struct Window {
     pub vcpus: usize,
     pub hz: u64,
     pub agent_cpu_seconds: f64,
+    pub agent_memory_gib: f64,
     pub agent_tgid: u32,
+    /// Of the whole node.
+    pub memory_gib: f64,
     pub quality: Quality,
+}
+
+/// What a unit of each resource costs in a month.
+#[derive(Clone, Copy)]
+struct Prices {
+    core: f64,
+    gib: f64,
 }
 
 /// The first datagram of a flow leaves before NAT has picked a backend, so a few
@@ -160,10 +186,16 @@ pub const NOTABLE_BYTES: u64 = 1 << 20;
 pub type Known = HashMap<String, WorkloadReport>;
 
 pub fn analyze(cfg: &Config, win: &Window, workloads: &[Workload], known: &Known) -> Report {
-    let core_month = cfg.node.hourly_usd / win.vcpus as f64 * HOURS_PER_MONTH;
+    let node = cfg.node.hourly_usd * HOURS_PER_MONTH;
+    let gib = cfg.node.memory_usd_per_gib_hour * HOURS_PER_MONTH;
+    let memory = win.memory_gib * gib;
+    let prices = Prices {
+        core: (node - memory) / win.vcpus as f64,
+        gib,
+    };
     let mut out: Vec<WorkloadReport> = workloads
         .iter()
-        .map(|w| one(cfg, win, core_month, w, known.get(&w.name)))
+        .map(|w| one(cfg, win, prices, w, known.get(&w.name)))
         .filter(|w| {
             w.usd_month >= 0.005
                 || w.risks.iter().any(|r| r.score >= SUSPICIOUS)
@@ -177,6 +209,13 @@ pub fn analyze(cfg: &Config, win: &Window, workloads: &[Workload], known: &Known
     let agent_cores = win.agent_cpu_seconds / win.seconds;
     let used: f64 = workloads.iter().map(|w| w.cpu_seconds).sum::<f64>() / win.seconds;
     let idle = (win.vcpus as f64 - used).max(0.0);
+    let used_gib: f64 = workloads.iter().map(|w| w.memory_gib).sum();
+    // The kernel's own memory belongs to nobody, so it counts as idle.
+    let idle_gib = (win.memory_gib - used_gib).max(0.0);
+    let agent_gib = if gib > 0.0 { win.agent_memory_gib } else { 0.0 };
+    let rest = |used: f64, agent: f64, of: fn(&WorkloadReport) -> f64| {
+        (used - agent - out.iter().map(of).sum::<f64>()).max(0.0)
+    };
     let mut quality = win.quality.clone();
     quality.unpriced_bytes = out
         .iter()
@@ -189,15 +228,20 @@ pub fn analyze(cfg: &Config, win: &Window, workloads: &[Workload], known: &Known
         node: cfg.node.label.clone(),
         cluster: cfg.node.cluster.clone(),
         zone: cfg.node.zone.clone(),
-        node_usd_month: cfg.node.hourly_usd * HOURS_PER_MONTH,
+        node_usd_month: node,
         vcpus: win.vcpus,
+        memory_gib: win.memory_gib,
+        memory_usd_month: memory,
         seconds: win.seconds,
         hz: win.hz,
         idle_cores: idle,
-        idle_usd_month: idle * core_month,
+        idle_memory_gib: idle_gib,
+        idle_usd_month: idle * prices.core + idle_gib * gib,
         agent_cores,
-        agent_usd_month: agent_cores * core_month,
-        small_cores: (used - agent_cores - out.iter().map(|w| w.cores).sum::<f64>()).max(0.0),
+        agent_memory_gib: agent_gib,
+        agent_usd_month: agent_cores * prices.core + agent_gib * gib,
+        small_cores: rest(used, agent_cores, |w| w.cores),
+        small_memory_gib: rest(used_gib, agent_gib, |w| w.memory_gib),
         net_usd_month: out.iter().map(|w| w.net_usd_month).sum(),
         quality,
         workloads: out,
@@ -207,18 +251,21 @@ pub fn analyze(cfg: &Config, win: &Window, workloads: &[Workload], known: &Known
 fn one(
     cfg: &Config,
     win: &Window,
-    core_month: f64,
+    prices: Prices,
     w: &Workload,
     base: Option<&WorkloadReport>,
 ) -> WorkloadReport {
     let mut cpu_seconds = w.cpu_seconds;
+    let mut memory_gib = w.memory_gib;
     let mut samples = w.samples;
     if let Some(me) = w.processes.get(&win.agent_tgid) {
         cpu_seconds = (cpu_seconds - win.agent_cpu_seconds).max(0.0);
+        memory_gib = (memory_gib - win.agent_memory_gib).max(0.0);
         samples -= me.samples;
     }
     let cores = cpu_seconds / win.seconds;
-    let cpu_usd = cores * core_month;
+    let cpu_usd = cores * prices.core;
+    let memory_usd = memory_gib * prices.gib;
     let per_sample = if samples > 0 {
         cores / samples as f64
     } else {
@@ -252,7 +299,7 @@ fn one(
                     .max_by_key(|(l, n)| (*n, *l))
                     .map(|(l, _)| l.into()),
                 cores: c,
-                usd_month: c * core_month,
+                usd_month: c * prices.core,
                 error: 1.96 * ((1.0 - share).max(0.0) / n.seen as f64).sqrt(),
                 baseline_usd_month: base.map(|b| {
                     b.functions
@@ -271,7 +318,7 @@ fn one(
         (f.cores, f.usd_month, f.error) = (cores, cpu_usd, 1.0);
     }
 
-    let scale = HOURS_PER_MONTH * 3600.0 / win.seconds / GB;
+    let scale = HOURS_PER_MONTH * 3600.0 / win.seconds / GIB;
     let mut traffic: Vec<TrafficCost> = w
         .traffic
         .iter()
@@ -307,7 +354,7 @@ fn one(
                 exe: p.exe.clone(),
                 score,
                 cores: c,
-                usd_month: c * core_month,
+                usd_month: c * prices.core,
                 reasons,
             })
         })
@@ -318,11 +365,13 @@ fn one(
             .then(b.usd_month.total_cmp(&a.usd_month))
     });
 
-    let total = cpu_usd + net_usd;
+    let total = cpu_usd + memory_usd + net_usd;
     let traffic_exact = win.quality.overhead.level < Level::EstimatedNetwork;
     let (mut verdict, mut explanation) = verdict(
         &Totals {
             cpu: cpu_usd,
+            memory: memory_usd,
+            memory_gib,
             net: net_usd,
             exact: traffic_exact,
         },
@@ -333,7 +382,7 @@ fn one(
     );
     // The runtime's helpers get busy in every rollout. That is not the team's
     // code, so only an attack counts there.
-    let cost = matches!(verdict, Verdict::CodeRegression | Verdict::CostlyTraffic);
+    let cost = !matches!(verdict, Verdict::Normal | Verdict::SuspiciousProcess);
     if cost && w.name.ends_with(POD_RUNTIME) {
         verdict = Verdict::Normal;
         explanation = format!("container runtime at work: {explanation}");
@@ -357,6 +406,8 @@ fn one(
         pods: w.pods.clone(),
         cores,
         cpu_usd_month: cpu_usd,
+        memory_gib,
+        memory_usd_month: memory_usd,
         net_usd_month: net_usd,
         traffic_exact,
         usd_month: total,
@@ -545,6 +596,8 @@ fn part(cause: f64, delta: f64) -> String {
 
 struct Totals {
     cpu: f64,
+    memory: f64,
+    memory_gib: f64,
     net: f64,
     exact: bool,
 }
@@ -579,7 +632,11 @@ fn verdict(
     };
     let exact = now.exact && b.traffic_exact;
     let (total, before, what) = if exact {
-        (now.cpu + now.net, b.usd_month, "cost matches the baseline")
+        (
+            now.cpu + now.net,
+            b.cpu_usd_month + b.net_usd_month,
+            "cost matches the baseline",
+        )
     } else {
         (
             now.cpu,
@@ -588,7 +645,18 @@ fn verdict(
         )
     };
     let delta = total - before;
-    if delta < MIN_DELTA_USD_MONTH || delta < before * REGRESSION {
+    let grew =
+        |delta: f64, before: f64| delta >= MIN_DELTA_USD_MONTH && delta >= before * REGRESSION;
+    if !grew(delta, before) {
+        // On its own, or a leak in a program that is busy otherwise goes unseen.
+        let memory = now.memory - b.memory_usd_month;
+        if grew(memory, b.memory_usd_month) {
+            let text = format!(
+                "uses {:.2} GiB of memory, {:.2} before: ${memory:.2}/month more; {quiet}",
+                now.memory_gib, b.memory_gib
+            );
+            return (Verdict::MemoryGrowth, text);
+        }
         return (Verdict::Normal, format!("{what}; {quiet}"));
     }
     let grew = |f: &FunctionCost| f.usd_month - f.baseline_usd_month.unwrap_or(0.0);
@@ -658,7 +726,9 @@ mod tests {
             vcpus: 2,
             hz: 49,
             agent_cpu_seconds: 0.0,
+            agent_memory_gib: 0.0,
             agent_tgid: 1,
+            memory_gib: 8.0,
             quality: Quality::default(),
         }
     }
@@ -693,6 +763,50 @@ mod tests {
             processes: BTreeMap::from([(7, p)]),
             ..Default::default()
         }
+    }
+
+    /// The same node, with 0.005 of its 0.10 an hour for each of 8 GiB.
+    fn run_with_memory(w: Workload, base: Option<&Report>) -> Report {
+        let mut cfg = cfg();
+        cfg.node.memory_usd_per_gib_hour = 0.005;
+        let known = base.map(crate::baseline::known).unwrap_or_default();
+        analyze(&cfg, &win(), &[w], &known)
+    }
+
+    #[test]
+    fn memory_comes_out_of_the_price_of_the_node() {
+        let mut w = workload(100.0, &[("f", 100)]); // one of two cores
+        w.memory_gib = 2.0; // of eight
+        let r = run_with_memory(w, None);
+        let x = &r.workloads[0];
+        assert!((x.memory_usd_month - 2.0 * 0.005 * 730.0).abs() < 1e-9);
+        assert!((x.cpu_usd_month - (0.10 - 0.04) / 2.0 * 730.0).abs() < 1e-9);
+        assert!((x.usd_month + r.idle_usd_month - r.node_usd_month).abs() < 1e-9);
+        assert_eq!((r.idle_cores, r.idle_memory_gib), (1.0, 6.0));
+    }
+
+    #[test]
+    fn a_leak_is_found_in_a_busy_program() {
+        let with = |gib: f64| {
+            let mut w = workload(150.0, &[("f", 100)]);
+            w.memory_gib = gib;
+            w
+        };
+        let base = run_with_memory(with(1.0), None);
+        let same = run_with_memory(with(1.2), Some(&base));
+        assert_eq!(same.workloads[0].verdict, Verdict::Normal);
+        let leak = run_with_memory(with(2.5), Some(&base));
+        let w = &leak.workloads[0];
+        assert_eq!(w.verdict, Verdict::MemoryGrowth, "{}", w.explanation);
+        assert!(w.explanation.contains("2.50 GiB of memory, 1.00 before"));
+        // More CPU explains itself first, with the function to look at.
+        let mut both = with(2.5);
+        both.cpu_seconds = 100.0;
+        let mut half = with(1.0);
+        half.cpu_seconds = 50.0;
+        let base = run_with_memory(half, None);
+        let r = run_with_memory(both, Some(&base));
+        assert_eq!(r.workloads[0].verdict, Verdict::CodeRegression);
     }
 
     fn run(w: Workload, base: Option<&Report>) -> Report {

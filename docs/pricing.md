@@ -12,15 +12,31 @@ function_cpu_usd   = workload_cpu_usd × function_samples / workload_samples
 
 `cpu_seconds` is the kernel's own accounting for the cgroup, so the workload is exact. Samples only decide how it splits between functions. The error shown is the 95% sampling error.
 
+## Memory
+
+Priced when the sheet has `memory_usd_per_gib_hour`. That amount comes out of `hourly_usd`, so the node still costs what you pay:
+
+```
+core_hour           = (node_hourly_usd − node_GiB × memory_usd_per_gib_hour) / vCPUs
+workload_memory_usd = average_GiB × hours × memory_usd_per_gib_hour
+```
+
+Providers do not publish the split. Derive it from two instance types that differ only in memory: the difference in price divided by the difference in GiB.
+
+`average_GiB` is what the kubelet calls the working set: the memory of the cgroup without file cache that was not used lately. It is read every five seconds and weighed by time. Memory is billed per workload, not per function.
+
+A workload whose memory cost grew by 40% and $0.50 a month gets the verdict `memory_growth`, judged on its own so that a leak in a busy program is not hidden by its CPU bill.
+
 ## Idle capacity
 
-A node costs the same when nobody uses it. Each workload gets a share in proportion to the cores it used:
+A node costs the same when nobody uses it. Each workload gets a share in proportion to what it used, separately for cores and for memory:
 
 ```
-idle_usd = cpu_usd × (node_vCPUs / used_vCPUs − 1)
+idle_usd = cpu_usd    × (node_vCPUs / used_vCPUs − 1)
+         + memory_usd × (node_GiB / used_GiB − 1)
 ```
 
-For every window, `cpu_usd + idle_usd` over all exported rows is the price of the node. Two rows make that complete: `(culprit)` for the agent itself and `(small workloads)` for everything too small to list. The tests check this sum.
+The kernel's own memory belongs to no workload and counts as idle. For every window, `cpu_usd + memory_usd + idle_usd` over all exported rows is the price of the node. Two rows make that complete: `(culprit)` for the agent itself and `(small workloads)` for everything too small to list. The tests check this sum.
 
 ## Network
 
@@ -37,4 +53,4 @@ One sample is taken per 64 KiB, at most 40 a second and core. Traffic too small 
 
 `deploy/clickhouse.sql` creates `culprit.windows`, `culprit.functions` and the view `culprit.daily`. Columns ending in `_usd`, `_seconds` and `_bytes` can be summed. Columns ending in `_usd_month` are rates and must not be.
 
-What the invoice contains and culprit does not: memory priced separately, disks, load balancers, NAT gateways, TCP/IP headers and retransmits, support and tax.
+What the invoice contains and culprit does not: disks, load balancers, NAT gateways, TCP/IP headers and retransmits, support and tax.

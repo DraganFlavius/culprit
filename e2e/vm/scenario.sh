@@ -12,7 +12,7 @@ $IP netns exec peer $IP addr add 10.0.1.10/24 dev v1
 for a in 10.0.2.10 203.0.113.50 10.77.0.9 169.254.169.254; do $IP netns exec peer $IP addr add $a/32 dev v1; $IP route add $a via 10.0.1.10; done
 $IP route add 10.96.0.0/16 via 10.0.1.10
 $IP netns exec peer /bin/loads sink & $IP netns exec peer /bin/loads slow-sink & sleep 1
-C=/sys/fs/cgroup; mkdir -p $C/shop
+C=/sys/fs/cgroup; mkdir -p $C/shop; for g in $C $C/shop; do echo +memory > $g/cgroup.subtree_control; done
 for w in checkout-api image-resizer reports-worker web-frontend; do mkdir -p $C/shop/$w; done
 in_cg() { sh -c 'echo $$ > /sys/fs/cgroup/shop/$1/cgroup.procs; shift; exec "$@"' sh "$@"; }
 clean() { for f in $C/shop/*/cgroup.procs; do for p in $(cat $f); do kill -9 $p; done; done 2>/dev/null; sleep 1; }
@@ -39,6 +39,8 @@ agent late-start 10 --baseline $O/baseline/report.json; fin; clean
 agent signals 12 --baseline $O/baseline/report.json
 in_cg image-resizer loads net-bench 1 169.254.169.254 &
 in_cg image-resizer culprit report --prices /prices.toml --seconds 1 --out /tmp/rogue >/dev/null 2>&1 & fin
+
+agent memory 14 --baseline $O/baseline/report.json; in_cg image-resizer loads hold 12 256 & fin
 
 agent exact-blocking 18; in_cg reports-worker loads reports 8 10.0.2.10 & in_cg checkout-api checkout v2 10 & fin
 agent exact-fast 16; in_cg reports-worker loads nb-writer 8 10.0.2.10 9000 & fin

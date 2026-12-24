@@ -77,7 +77,8 @@ impl Baseline {
                 blend_traffic(&mut l.mean, w, f64::from(l.traffic_windows));
                 changed = true;
             }
-            l.mean.usd_month = l.mean.cpu_usd_month + l.mean.net_usd_month;
+            l.mean.usd_month =
+                l.mean.cpu_usd_month + l.mean.memory_usd_month + l.mean.net_usd_month;
             l.mean.traffic_exact = l.traffic_windows >= need;
         }
         changed
@@ -103,6 +104,8 @@ fn empty(name: &str) -> WorkloadReport {
         pods: BTreeSet::new(),
         cores: 0.0,
         cpu_usd_month: 0.0,
+        memory_gib: 0.0,
+        memory_usd_month: 0.0,
         net_usd_month: 0.0,
         traffic_exact: false,
         usd_month: 0.0,
@@ -127,6 +130,8 @@ fn mix(old: &mut f64, new: f64, n: f64) {
 fn blend_cpu(m: &mut WorkloadReport, w: &WorkloadReport, n: f64) {
     mix(&mut m.cores, w.cores, n);
     mix(&mut m.cpu_usd_month, w.cpu_usd_month, n);
+    mix(&mut m.memory_gib, w.memory_gib, n);
+    mix(&mut m.memory_usd_month, w.memory_usd_month, n);
     for f in &w.functions {
         if !m.functions.iter().any(|x| x.name == f.name) {
             m.functions.push(FunctionCost {

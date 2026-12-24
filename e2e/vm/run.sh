@@ -27,7 +27,7 @@ cp "$(command -v ip)" fs/sbin/ip; cp "$(readlink -f "$(command -v iptables-legac
 cp -r /usr/lib/x86_64-linux-gnu/xtables fs/usr/lib/x86_64-linux-gnu/
 cp "$target/release/culprit" checkout loads fs/bin/
 cp "$here/init" fs/init; cp "$here/scenario.sh" "$app/e2e/workloads/overhead.sh" fs/; chmod +x fs/init
-cp "$app/config/prices.example.toml" fs/prices.toml
+sed "s/^# memory_usd/memory_usd/" "$app/config/prices.example.toml" > fs/prices.toml
 echo fake-demo-token > fs/var/run/secrets/kubernetes.io/serviceaccount/token
 module() { # name destination; compressed since 24.04
   local f; f=$(find -L kernel/lib/modules -name "$1.ko" -o -name "$1.ko.zst" | head -1)
