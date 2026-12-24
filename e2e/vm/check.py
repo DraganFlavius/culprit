@@ -46,6 +46,11 @@ for r, when in ((inc, "incident"), (late, "agent started after the attacker")):
         check(f"{when}: {w} is {v}", got["verdict"] == v, got["explanation"])
 busy = workload(inc, "shop/search-api")
 check("three times the requests are more work, not a regression", busy["cpu_usd_month"] > 2 * busy["baseline_usd_month"] and "same mix of functions" in busy["explanation"], busy["explanation"])
+if busy["verdict"] != "normal":
+    for r, when in ((base, "before"), (inc, "after")):
+        w = workload(r, "shop/search-api")
+        rates = {k: round(w[k]) for k in ("sent_per_second", "received_per_second")}
+        print("     ", when, rates, [(f["name"], round(f["usd_month"] / w["cpu_usd_month"], 2), round(f["error"], 2)) for f in w["functions"]])
 check("the guilty function is named", "verify_token" in workload(inc, "shop/checkout-api")["explanation"])
 sig = workload(report("signals"), "shop/image-resizer")
 why = " ".join(x for k in sig["risks"] for x in k["reasons"])

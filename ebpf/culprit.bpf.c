@@ -581,16 +581,18 @@ static __always_inline void commit(void *ctx, struct SockState *s, struct Ctrl *
 	key.class_id = s->class_plus1 ? s->class_plus1 - 1 : UNKNOWN_ZONE;
 	key.epoch = c->epoch;
 	v = bpf_map_lookup_elem(&NET_BYTES, &key);
+	if (!v) {
+		// If another CPU is faster, its entry has room for our part as well.
+		__builtin_memset(&init, 0, sizeof(init));
+		bpf_map_update_elem(&NET_BYTES, &key, &init, BPF_NOEXIST);
+		v = bpf_map_lookup_elem(&NET_BYTES, &key);
+	}
 	if (v) {
 		v->tx += s->tx;
 		v->rx += s->rx;
 		v->calls += s->calls;
 	} else {
-		init.tx = s->tx;
-		init.rx = s->rx;
-		init.calls = s->calls;
-		if (bpf_map_update_elem(&NET_BYTES, &key, &init, BPF_NOEXIST))
-			drop(DROP_NET, bytes);
+		drop(DROP_NET, bytes);
 	}
 	s->tx = s->rx = 0;
 	s->calls = 0;
