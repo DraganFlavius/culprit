@@ -793,22 +793,36 @@ mod tests {
 
     #[test]
     fn a_helper_that_is_gone_or_stuck_is_replaced() {
+        // Small, so that no machine needs long for it.
+        let image = super::super::vdso_image();
+        let all: Vec<u64> = (0..image.len() as u64).step_by(64).collect();
+        let file = file_with(&image);
         let mut n = Native::new();
-        let (file, at) = own();
-        assert!(is_own(&n.names("own", &file, &[at])));
-        let signal = |n: &Native, signal| {
-            let pid = n.helper.as_ref().unwrap().child.id();
-            // SAFETY: our own child, which nobody has waited for.
-            assert_eq!(unsafe { libc::kill(pid as libc::pid_t, signal) }, 0);
+        let named = |n: &mut Native| {
+            let names = n.names("vdso", &file, &all).unwrap();
+            assert!(names.iter().any(|f| !f.0.is_empty()));
+            file.effort.get()
         };
-        signal(&n, libc::SIGKILL);
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(is_own(&n.names("own", &file, &[at])), "not to blame");
+        assert_eq!(named(&mut n), Effort::Everything);
 
-        signal(&n, libc::SIGSTOP);
-        n.patience = Duration::from_millis(300);
-        let got = n.names("own", &file, &[at]);
-        assert!(!is_own(&got), "less detail for a file that took too long");
+        // SAFETY: our own child, which nobody has waited for.
+        let signal = |pid: u32, s| unsafe { libc::kill(pid as libc::pid_t, s) };
+        let helper = |n: &Native| n.helper.as_ref().unwrap().child.id();
+        assert_eq!(signal(helper(&n), libc::SIGKILL), 0);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(named(&mut n), Effort::Everything, "not to blame");
+
+        assert_eq!(signal(helper(&n), libc::SIGSTOP), 0);
+        let stopped = |t: fs::DirEntry| {
+            let stat = fs::read_to_string(t.path().join("stat")).unwrap();
+            stat.rsplit(") ").next().unwrap().starts_with('T')
+        };
+        let threads = format!("/proc/{}/task", helper(&n));
+        while !fs::read_dir(&threads).unwrap().all(|t| stopped(t.unwrap())) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        n.patience = Duration::from_secs(2);
+        assert_eq!(named(&mut n), Effort::NamesOnly, "took too long");
     }
 
     #[test]
