@@ -13,4 +13,7 @@ COPY --from=build /culprit /culprit
 # capabilities only reach root; the chart drops all but the six it needs.
 FROM gcr.io/distroless/cc-debian13:latest@sha256:d3060f1f46d2e4b2e11b5dfc1244df4402ec9f3e3cc2ecca5eae6bd1ee76890a
 COPY --from=build /culprit /culprit
+LABEL org.opencontainers.image.source="https://github.com/DraganFlavius/culprit" \
+      org.opencontainers.image.description="Cost and risk per workload and function, from one eBPF agent per node" \
+      org.opencontainers.image.licenses="Apache-2.0 AND (GPL-2.0-only OR BSD-2-Clause)"
 ENTRYPOINT ["/culprit"]

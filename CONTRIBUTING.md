@@ -18,6 +18,7 @@ On Windows, double-click `e2e/all.cmd` with Docker Desktop running. With KVM the
 - **Fix the code, not the test.** Never relax an assertion or a security control to get a green run.
 - **Numbers need a source.** State which are exact, which are sampled, and what was measured where.
 - A bug fix comes with the test that would have caught it.
+- A change that an operator will notice gets a line in `CHANGELOG.md`. It becomes the text of the release.
 - Kernel code must load on Linux 5.15 and on RHEL 9, and must not lose data silently. Never read a classic tracepoint by fixed offsets, except the arguments of system calls: Red Hat's kernels have another layout.
 
 ## Licence and sign-off

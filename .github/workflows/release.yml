@@ -40,6 +40,7 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
           grep -qx "version: $version" deploy/helm/culprit/Chart.yaml
           grep -qx "appVersion: \"$version\"" deploy/helm/culprit/Chart.yaml
+          grep -qx "## $version" CHANGELOG.md
           echo "version=$version" >> "$GITHUB_OUTPUT"
           [ "$PUBLISH" = true ] || exit 0
           [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "the tag says $GITHUB_REF_NAME, the code $version"; exit 1; }
@@ -134,6 +135,10 @@ jobs:
           cd dist
           sha256sum ./*.tgz ./*.tar.gz | tee SHA256SUMS
           [ "$PUBLISH" != true ] || cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
+      - name: What is new
+        run: |
+          awk -v v="## $VERSION" '/^## / { on = $0 == v; next } on' CHANGELOG.md | sed '/./,$!d' > notes.md
+          cat notes.md; [ -s notes.md ]
       - name: Attach the files to the release, or draft one
         if: env.PUBLISH == 'true'
         run: |
@@ -141,8 +146,9 @@ jobs:
           # files join what is there.
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" --clobber dist/*
+            [ -n "$(gh release view "$GITHUB_REF_NAME" --json body --jq .body)" ] || gh release edit "$GITHUB_REF_NAME" --notes-file notes.md
           else
-            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes dist/*
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "$GITHUB_REF_NAME" --notes-file notes.md dist/*
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: env.PUBLISH != 'true'
