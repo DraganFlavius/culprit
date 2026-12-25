@@ -70,8 +70,21 @@ struct msghdr___cr {
 struct linux_binprm___cr {
 	const char *filename;
 };
-struct filename___cr {
-	const char *name;
+struct qstr___cr {
+	const unsigned char *name;
+};
+struct inode___cr {
+	unsigned long i_ino;
+};
+struct dentry___cr {
+	struct qstr___cr d_name;
+	struct inode___cr *d_inode;
+};
+struct path___cr {
+	struct dentry___cr *dentry;
+};
+struct file___cr {
+	struct path___cr f_path;
 };
 
 union nf_inet_addr {
@@ -138,8 +151,12 @@ struct lpm_key {
 	__u32 prefixlen;
 	struct addr16 addr;
 };
-struct path_buf {
-	char b[128];
+struct FileName {
+	char b[32];
+};
+struct Opened {
+	__u64 inode;
+	__u64 tgid;
 };
 
 struct Sample {
@@ -216,9 +233,16 @@ struct {
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 64);
-	__type(key, struct path_buf);
+	__type(key, struct FileName);
 	__type(value, __u32);
 } SENSITIVE SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct Opened);
+	__type(value, __u64); // when it was last reported
+} OPENED SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_RINGBUF);
@@ -239,13 +263,6 @@ struct {
 	__type(key, __u32);
 	__type(value, __u64);
 } PERCPU SEC(".maps");
-
-struct {
-	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__uint(max_entries, 1);
-	__type(key, __u32);
-	__type(value, struct path_buf);
-} PATH SEC(".maps");
 
 // ---------------------------------------------------------------- Helpers ----
 
@@ -835,37 +852,43 @@ int BPF_PROG(cr_exec, struct task_struct___cr *task, int old_pid, struct linux_b
 	return 0;
 }
 
-static __always_inline void sensitive_open(struct filename___cr *name)
+static __always_inline void sensitive_open(struct file___cr *file)
 {
-	__u32 zero = 0;
+	struct dentry___cr *found = BPF_CORE_READ(file, f_path.dentry);
+	struct FileName name = {}; // the key is the whole buffer, zeroed past the NUL
+	struct Opened key = {};
+	__u64 now, *last;
 	struct Signal *s;
-	struct path_buf *p = bpf_map_lookup_elem(&PATH, &zero);
 
-	if (!p)
+	if (bpf_probe_read_kernel_str(&name, sizeof(name), BPF_CORE_READ(found, d_name.name)) <= 0 ||
+	    !bpf_map_lookup_elem(&SENSITIVE, &name))
 		return;
-	// The key is the whole buffer, so it must be zeroed past the NUL.
-	__builtin_memset(p, 0, sizeof(*p));
-	if (bpf_probe_read_kernel_str(p, sizeof(*p), BPF_CORE_READ(name, name)) <= 0)
+	// Once in a while is enough. Nobody can fill the buffer with the same file.
+	key.inode = BPF_CORE_READ(found, d_inode, i_ino);
+	key.tgid = bpf_get_current_pid_tgid() >> 32;
+	now = bpf_ktime_get_ns();
+	last = bpf_map_lookup_elem(&OPENED, &key);
+	if (last && now - *last < 5000000000ULL)
 		return;
-	if (p->b[0] != '/' || !bpf_map_lookup_elem(&SENSITIVE, p))
-		return;
+	bpf_map_update_elem(&OPENED, &key, &now, BPF_ANY);
 	s = reserve(SIG_SENSITIVE_OPEN);
 	if (!s)
 		return;
-	bpf_probe_read_kernel(s->path, sizeof(s->path), p);
+	if (bpf_d_path((struct path *)&file->f_path, (char *)s->path, sizeof(s->path)) <= 0) {
+		bpf_ringbuf_discard(s, 0);
+		return;
+	}
 	bpf_ringbuf_submit(s, 0);
 }
 
-// Every way to open a file by name ends here, with the kernel's own copy of the
-// name. At the entry of the system call the name is still in the caller's memory,
-// where a page that was never touched cannot be read, and another thread can
-// change it. The function is do_file_open since Linux 7.0.
-SEC("fentry/do_filp_open")
-int BPF_PROG(cr_open, int dfd, struct filename___cr *name)
+// Every file that is opened passes here, once it is found and allowed. What counts is
+// where the file is, so a relative path, a link or /proc/PID/root hides nothing.
+SEC("fentry/security_file_open")
+int BPF_PROG(cr_open, struct file___cr *file)
 {
 	__u64 t = clock_in();
 
-	sensitive_open(name);
+	sensitive_open(file);
 	return clock_out(t);
 }
 

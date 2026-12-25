@@ -82,7 +82,7 @@ How it works, what each setting costs, and what to do when a name is missing: [d
 - A pod whose zone does not follow from its node's address range (EKS, Calico, Cilium), and a node that joins later, are looked up when the first traffic to them shows; what was sent until then, usually for a minute, is listed as `unknown-zone`. Eight addresses are looked up per minute, the largest first. `[kubernetes.zone_cidrs]` makes that unnecessary.
 - In clusters whose pods have public IPv6 addresses, pods look like the internet until the subnets are listed under `[kubernetes.zone_cidrs]`.
 - More traffic with the same mix of functions is taken for more work, not a regression. A workload without traffic gives no such hint: if its work has a daily rhythm, learn over a full day.
-- Sensitive files are matched by absolute path, so a relative path or symlink evades that one signal.
+- Sensitive files are known by where they are, so relative paths and links hide nothing. A program that may change its root directory or mount can still give a file another place, and evades that one signal.
 - An idle core still costs money: a cheaper function lowers the bill only when requests or node count go down.
 
 ## Open core

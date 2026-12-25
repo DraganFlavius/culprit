@@ -114,7 +114,8 @@ pub struct Collector {
     cgroups: HashMap<u64, PathBuf>,
     /// And those that ended in this window, for their names.
     seen: HashMap<u64, PathBuf>,
-    cpu_last: HashMap<u64, u64>,
+    /// What each cgroup had used, and how many readings ago it was last there.
+    cpu_last: HashMap<u64, (u64, u8)>,
     cpu_at: Instant,
     memory_at: Instant,
     memory_seconds: f64,
@@ -126,6 +127,8 @@ pub struct Collector {
 
 /// A pod's own cgroup, outside its containers: the container runtime's helpers.
 const POD_RUNTIME: &str = "(pod)";
+/// Readings for which a cgroup that is not there is still remembered.
+const OVERLOOKED: u8 = 10;
 /// Kernel threads, and whatever else is in no service and no container.
 const HOST: &str = "(host)";
 
@@ -204,7 +207,7 @@ impl Collector {
         // Usage before our start is not ours to report. A cgroup that appears
         // later has no entry here, so all of its usage counts.
         for (id, path) in &c.cgroups {
-            c.cpu_last.insert(*id, usage_usec(path).unwrap_or(0));
+            c.cpu_last.insert(*id, (usage_usec(path).unwrap_or(0), 0));
         }
         c
     }
@@ -388,19 +391,23 @@ impl Collector {
 
     fn account_cpu(&mut self) {
         let mut spent: HashMap<&Path, u64> = HashMap::new();
-        let mut now = HashMap::new();
         self.cpu_at = Instant::now();
+        // One that is missing may only have been overlooked. Forgotten at once, it
+        // would come back with all that it ever used as the bill of one window.
+        self.cpu_last.retain(|_, (_, missing)| {
+            *missing += 1;
+            *missing <= OVERLOOKED
+        });
         for (id, path) in &self.cgroups {
-            let before = self.cpu_last.get(id).copied().unwrap_or(0);
+            let before = self.cpu_last.get(id).map_or(0, |(usec, _)| *usec);
             // Unreadable this time: what it uses is counted at the next one.
             let total = usage_usec(path).unwrap_or(before);
             spent.insert(path, total.saturating_sub(before));
-            now.insert(*id, total);
+            self.cpu_last.insert(*id, (total, 0));
         }
         for (id, usec) in own(&self.cgroups, &spent) {
             self.window.entry(id).or_default().cpu_seconds += usec as f64 / 1e6;
         }
-        self.cpu_last = now;
     }
 
     /// Looks at every visit and weighs by the time since the last one, so what came
@@ -679,16 +686,26 @@ mod tests {
         // The same path, but the second cgroup is another one than the first.
         c.seen = HashMap::from([(1, dir.clone()), (2, dir.clone())]);
         c.cgroups = HashMap::from([(2, dir.clone())]);
-        c.cpu_last = HashMap::from([(1, 9_000_000)]);
+        c.cpu_last = HashMap::from([(1, (9_000_000, 0))]);
         used(3_000_000).unwrap();
         c.account_cpu();
         fs::remove_file(dir.join("cpu.stat")).unwrap();
         c.account_cpu();
         used(4_000_000).unwrap();
         c.account_cpu();
+        // Overlooked once: what it used before is not billed again.
+        let all = std::mem::take(&mut c.cgroups);
+        c.account_cpu();
+        c.cgroups = all;
+        used(5_000_000).unwrap();
+        c.account_cpu();
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(c.window.len(), 1);
-        assert_eq!(c.window[&2].cpu_seconds, 4.0);
+        assert_eq!(c.window[&2].cpu_seconds, 5.0);
+        // One that is gone is not remembered for ever.
+        c.cgroups.clear();
+        (0..=OVERLOOKED).for_each(|_| c.account_cpu());
+        assert!(c.cpu_last.is_empty());
         assert_eq!(c.name(1), c.name(2));
     }
 

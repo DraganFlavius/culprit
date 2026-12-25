@@ -21,7 +21,7 @@ use aya::{
 use culprit_abi as abi;
 
 use crate::{
-    config::Config,
+    config::{Config, Risk},
     conntrack,
     net::{network, octets, parse_cidr},
 };
@@ -106,6 +106,7 @@ pub struct Probes {
     nat_attached: bool,
     pub nat_status: String,
     btf: Btf,
+    risk: Risk,
     unknown_zone: u16,
     /// What the kernel's table of price classes holds.
     ranges: Map<([u8; 16], u32), u16>,
@@ -134,13 +135,14 @@ impl Probes {
             .load(OBJECT)
             .context("load eBPF object")?;
 
-        let mut sensitive: HashMap<_, [u8; 128], u32> =
+        // The kernel compares the last part of the name, poll_signals all of it.
+        let mut sensitive: HashMap<_, [u8; 32], u32> =
             HashMap::try_from(bpf.map_mut("SENSITIVE").context("SENSITIVE")?)?;
         for path in &cfg.risk.sensitive_paths {
-            let mut key = [0u8; 128];
-            let bytes = path.as_bytes();
-            anyhow::ensure!(bytes.len() < key.len(), "sensitive path too long: {path}");
-            key[..bytes.len()].copy_from_slice(bytes);
+            let name = path.rsplit('/').next().unwrap_or_default().as_bytes();
+            let mut key = [0u8; 32];
+            let n = name.len().min(key.len() - 1);
+            key[..n].copy_from_slice(&name[..n]);
             sensitive.insert(&key, &1, 0)?;
         }
 
@@ -161,6 +163,7 @@ impl Probes {
             nat_attached: false,
             nat_status: String::new(),
             btf,
+            risk: cfg.risk.clone(),
             unknown_zone,
             ranges: Map::new(),
             bpf,
@@ -208,17 +211,14 @@ impl Probes {
                 .with_context(|| format!("load {name}"))?;
             p.attach().with_context(|| format!("attach {tp}"))?;
         }
-        // These functions are no interface, and one was renamed already: one signal
-        // less is no reason to measure nothing.
+        // These functions are no interface: one signal less is no reason to measure
+        // nothing.
         let p: &mut FEntry = self
             .bpf
             .program_mut("cr_open")
             .context("cr_open")?
             .try_into()?;
-        match p
-            .load("do_file_open", &self.btf)
-            .or_else(|_| p.load("do_filp_open", &self.btf))
-        {
+        match p.load("security_file_open", &self.btf) {
             Ok(()) => p.attach().map(drop).context("attach cr_open")?,
             Err(ProgramError::Btf(e)) => {
                 eprintln!("culprit: opened files are not watched on this kernel: {e}");
@@ -501,11 +501,18 @@ impl Probes {
                 .iter()
                 .position(|c| *c == 0)
                 .unwrap_or(raw.path.len());
+            let mut path = String::from_utf8_lossy(&raw.path[..end]).into_owned();
+            if matches!(kind, SignalKind::SensitiveOpen) {
+                match self.risk.sensitive(&path) {
+                    Some(name) => path.clone_from(name),
+                    None => continue, // another file with the same last name
+                }
+            }
             out.push(Signal {
                 cgroup: raw.cgroup,
                 tgid: raw.tgid,
                 kind,
-                path: String::from_utf8_lossy(&raw.path[..end]).into_owned(),
+                path,
             });
         }
         out

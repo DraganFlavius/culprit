@@ -199,7 +199,27 @@ pub struct Risk {
     pub trusted_workloads: Vec<String>,
 }
 
+/// Where a file really is, as the kernel says it. `/var/run` is a link to `/run` in most
+/// images. Kubernetes keeps what it mounts in a directory with a date and links to it:
+/// `serviceaccount/..2026_12_25_08_30_00.1234/token`.
+fn place(path: &str) -> String {
+    let path = path
+        .strip_prefix("/var")
+        .filter(|p| p.starts_with("/run/"))
+        .unwrap_or(path);
+    let parts = path
+        .split('/')
+        .filter(|p| !p.is_empty() && !p.starts_with(".."));
+    parts.flat_map(|p| ["/", p]).collect()
+}
+
 impl Risk {
+    /// The sensitive path that `opened` is, under the name it has in the price sheet.
+    pub fn sensitive(&self, opened: &str) -> Option<&String> {
+        let opened = place(opened);
+        self.sensitive_paths.iter().find(|p| place(p) == opened)
+    }
+
     pub fn trusts(&self, workload: &str) -> bool {
         self.trusted_workloads
             .iter()
@@ -217,7 +237,6 @@ impl Default for Risk {
             sensitive_paths: own(&[
                 "/etc/shadow",
                 "/var/run/secrets/kubernetes.io/serviceaccount/token",
-                "/run/secrets/kubernetes.io/serviceaccount/token",
                 "/root/.aws/credentials",
             ]),
             writable_dirs: own(&["/tmp/", "/var/tmp/", "/dev/shm/", "/run/shm/"]),
@@ -267,6 +286,12 @@ impl Config {
             "prices must be finite and non-negative"
         );
         anyhow::ensure!((1..=999).contains(&c.agent.hz), "agent.hz must be 1..=999");
+        for path in &c.risk.sensitive_paths {
+            anyhow::ensure!(
+                path.starts_with('/') && !path.ends_with('/') && path.len() < 128,
+                "risk.sensitive_paths takes files with their whole path: {path}"
+            );
+        }
         anyhow::ensure!(
             c.agent.window_seconds >= 5,
             "agent.window_seconds must be at least 5"
@@ -480,6 +505,29 @@ mod tests {
         c.classes()[usize::from(c.class_of(ip.parse().unwrap()))]
             .name
             .clone()
+    }
+
+    #[test]
+    fn a_sensitive_file_is_known_wherever_the_kernel_finds_it() {
+        let mut risk = Risk::default();
+        risk.sensitive_paths.push("/etc/shop/api-key".into());
+        let known = |p: &str| risk.sensitive(p).cloned().unwrap_or_default();
+        let token = "/var/run/secrets/kubernetes.io/serviceaccount/token";
+        assert_eq!(known(token), token);
+        let dated = "/run/secrets/kubernetes.io/serviceaccount/..2026_12_25_08_30_00.1234/token";
+        assert_eq!(known(dated), token);
+        assert_eq!(known(&format!("/var{dated}")), token);
+        assert_eq!(known("/etc/shadow"), "/etc/shadow");
+        assert_eq!(known("/etc/shop/..2026/api-key"), "/etc/shop/api-key");
+        for other in [
+            "/srv/token",
+            "/host/etc/shadow",
+            "/etc/shadow/x",
+            "/var/etc/shadow",
+            "",
+        ] {
+            assert_eq!(known(other), "", "{other}");
+        }
     }
 
     #[test]
