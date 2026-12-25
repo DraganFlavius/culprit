@@ -1,0 +1,36 @@
+# Alerts on what culprit exports through an OpenTelemetry collector (docs/export.md).
+# The agent's own findings are better evidence: they compare each workload with its past
+# and name the cause. These catch the rest, and an agent that is silent.
+groups:
+  - name: culprit
+    rules:
+      - alert: CulpritSuspiciousProcess
+        expr: max by (k8s_cluster_name, k8s_node_name, culprit_workload) (culprit_workload_risk_score_ratio) >= 60
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.culprit_workload }} on {{ $labels.k8s_node_name }} runs something that looks like an attack ({{ $value }}/100)"
+          description: "The finding in the agent's log lists the reasons: kubectl -n culprit logs -l app.kubernetes.io/name=culprit | grep suspicious_process"
+      - alert: CulpritWorkloadCostsMore
+        expr: |
+          sum by (k8s_cluster_name, culprit_workload) (rate(culprit_workload_cost_total{culprit_cost_type!="idle"}[6h])) * 3600 * 730
+            > 1.5 * sum by (k8s_cluster_name, culprit_workload) (rate(culprit_workload_cost_total{culprit_cost_type!="idle"}[6h] offset 1w)) * 3600 * 730 + 50
+        for: 1h
+        labels: { severity: info }
+        annotations:
+          summary: "{{ $labels.culprit_workload }} costs ${{ $value | printf \"%.0f\" }} a month, half as much again as a week ago, and at least $50 more"
+      - alert: CulpritAgentSilent
+        expr: |
+          count by (k8s_cluster_name, k8s_node_name) (last_over_time(culprit_agent_overhead_percent[6h]))
+            unless count by (k8s_cluster_name, k8s_node_name) (last_over_time(culprit_agent_overhead_percent[10m]))
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Nobody measures {{ $labels.k8s_node_name }} any more"
+          description: "If the node still exists, look at its pod in the namespace of culprit. This ends by itself six hours after a node is gone."
+      - alert: CulpritAgentOverBudget
+        expr: avg by (k8s_cluster_name, k8s_node_name) (avg_over_time(culprit_agent_overhead_percent[1h])) > 1
+        for: 1h
+        labels: { severity: warning }
+        annotations:
+          summary: "The agent uses {{ $value | printf \"%.2f\" }}% of {{ $labels.k8s_node_name }}"
+          description: "It counts less exactly to come back below budget_percent. If you allow it more, raise the limit here too."
