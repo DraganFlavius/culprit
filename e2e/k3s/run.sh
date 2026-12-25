@@ -51,8 +51,8 @@ fi
 sudo rm -rf "$state"
 
 cleanup() {
-  [ "$?" = 0 ] || { kubectl get pods -A -o wide; kubectl -n culprit describe pods | tail -30; sudo journalctl -u culprit-k3s --no-pager | tail -20; } || true
-  sudo systemctl stop culprit-k3s || true
+  [ "$?" = 0 ] || { kubectl get pods -A -o wide; kubectl -n culprit describe pods | tail -30; sudo journalctl -u k3s --no-pager | tail -20; } || true
+  sudo systemctl stop k3s || true
   # k3s leaves its containers running when it stops.
   sudo pkill -9 -f "$out/|containerd-shim-runc-v2 -namespace k8s.io" || true
   sudo ip link del shopnet || true
@@ -71,7 +71,7 @@ if [ "$(getenforce 2>/dev/null)" = Enforcing ]; then
 fi
 network=()
 [ "${NETWORK:-}" != cilium ] || network=(--flannel-backend=none --disable-network-policy --disable-kube-proxy)
-sudo systemd-run -q --unit=culprit-k3s -p Delegate=yes -p KillMode=process -p LimitNOFILE=1048576 "$k3s_binary" server \
+sudo systemd-run -q --unit=k3s -p Delegate=yes -p KillMode=process -p LimitNOFILE=1048576 "$k3s_binary" server \
   --disable traefik,servicelb,metrics-server,local-storage --node-name node-a --node-label topology.kubernetes.io/zone=eu-1a \
   "${network[@]}" "${selinux[@]}" --write-kubeconfig "$KUBECONFIG" --write-kubeconfig-mode 644
 within() { # seconds command...

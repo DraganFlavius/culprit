@@ -144,7 +144,7 @@ fn is_login(workload: &str) -> bool {
 }
 
 pub fn starts_containers(workload: &str) -> bool {
-    const SERVICES: [&str; 10] = [
+    const SERVICES: [&str; 13] = [
         "containerd",
         "docker",
         "crio",
@@ -155,7 +155,14 @@ pub fn starts_containers(workload: &str) -> bool {
         "rke2-server",
         "rke2-agent",
         "k0sworker",
+        "k0scontroller",
+        "snap.microk8s.daemon-containerd",
+        "snap.microk8s.daemon-kubelite",
     ];
+    // Talos has no systemd.
+    if matches!(workload, "podruntime/runtime" | "podruntime/kubelet") {
+        return true;
+    }
     let last = workload.rsplit('/').next().unwrap_or(workload);
     let service = |s: &str| SERVICES.contains(&s) && !workload.starts_with("kubepods");
     last == POD_RUNTIME || last.strip_suffix(".service").is_some_and(service)

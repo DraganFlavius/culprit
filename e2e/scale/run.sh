@@ -13,8 +13,8 @@ within() { # seconds command...
 STEP=build e2e/k3s/run.sh
 rm -rf "$out"; mkdir -p "$out"; sudo rm -rf /var/lib/culprit
 cleanup() {
-  [ "$?" = 0 ] || { kubectl -n culprit describe pods | tail -30; kubectl -n culprit logs ds/culprit | tail; sudo journalctl -u culprit-k3s --no-pager | tail -20; } || true
-  sudo systemctl stop culprit-k3s || true
+  [ "$?" = 0 ] || { kubectl -n culprit describe pods | tail -30; kubectl -n culprit logs ds/culprit | tail; sudo journalctl -u k3s --no-pager | tail -20; } || true
+  sudo systemctl stop k3s || true
   sudo pkill -9 -f "$bin/|containerd-shim-runc-v2 -namespace k8s.io" || true
   sudo ip link del farnet || true
 } 2>/dev/null
@@ -23,7 +23,7 @@ trap cleanup EXIT
 sudo ip link add farnet type dummy
 sudo ip addr add 10.200.0.7/32 dev farnet
 target/k3s/shop/loads sink & disown
-sudo systemd-run -q --unit=culprit-k3s -p Delegate=yes -p KillMode=process -p LimitNOFILE=1048576 "$bin/k3s" server \
+sudo systemd-run -q --unit=k3s -p Delegate=yes -p KillMode=process -p LimitNOFILE=1048576 "$bin/k3s" server \
   --disable traefik,servicelb,metrics-server,local-storage --cluster-cidr=100.64.0.0/10 --node-name node-a --node-label topology.kubernetes.io/zone=eu-1a --node-label pool=general \
   --kube-controller-manager-arg='controllers=*,-node-lifecycle-controller,-pod-garbage-collector-controller,-taint-eviction-controller' \
   --write-kubeconfig "$KUBECONFIG" --write-kubeconfig-mode 644

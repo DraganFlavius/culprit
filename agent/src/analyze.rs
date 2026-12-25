@@ -1071,7 +1071,13 @@ mod tests {
             (p.fresh, p.bpf_loads) = (true, bpf_loads);
             run(w, Some(&base)).workloads[0].verdict
         };
-        for service in ["containerd", "docker", "crio", "k3s-agent"] {
+        for service in [
+            "containerd",
+            "docker",
+            "crio",
+            "k3s-agent",
+            "snap.microk8s.daemon-containerd",
+        ] {
             let name = format!("system.slice/{service}.service");
             assert_eq!(judged(&name, 0), Verdict::Normal, "{service}");
         }
@@ -1097,9 +1103,10 @@ mod tests {
         };
         let attack = Verdict::SuspiciousProcess;
         assert_eq!(
-            first("system.slice/containerd.service", "/usr/bin/runc"),
+            first("runtime.slice/containerd.service", "/usr/bin/runc"),
             Verdict::Normal
         );
+        assert_eq!(first("podruntime/runtime", "/bin/runc"), Verdict::Normal);
         assert_eq!(
             first(
                 "system.slice/k3s.service",

@@ -30,11 +30,11 @@ cloud-localds "$vm/seed.img" "$vm/user-data" "$vm/meta-data"
 cleanup() {
   status=$?
   if [ $status != 0 ]; then
-    kubectl get nodes -o wide || true; sudo journalctl -u culprit-k3s --no-pager | tail -20 || true
+    kubectl get nodes -o wide || true; sudo journalctl -u k3s --no-pager | tail -20 || true
     in_vm sudo journalctl -u k3s-agent --no-pager -o cat 2>/dev/null | grep -v "network not ready" | cut -c1-300 | tail -60 || true; tail -20 "$vm/console.log" || true
   fi
   kill %1 2>/dev/null || true
-  sudo systemctl stop culprit-k3s 2>/dev/null || true
+  sudo systemctl stop k3s 2>/dev/null || true
   sudo pkill -9 -f "$bin/|containerd-shim-runc-v2 -namespace k8s.io" || true
   sudo pkill -F "$vm/dnsmasq.pid" 2>/dev/null || true
   sudo ip link del tap0 2>/dev/null || true
@@ -80,7 +80,7 @@ C
 server=() agent=()
 if [ "${NETWORK:-}" = cilium ]; then server=(--flannel-backend=none --disable-network-policy --disable-kube-proxy); else server=(--flannel-iface tap0); fi
 token=$(head -c 24 /dev/urandom | base64 | tr -dc a-zA-Z0-9)
-sudo systemd-run -q --unit=culprit-k3s -p Delegate=yes -p KillMode=process -p LimitNOFILE=1048576 "$bin/k3s" server --token "$token" \
+sudo systemd-run -q --unit=k3s -p Delegate=yes -p KillMode=process -p LimitNOFILE=1048576 "$bin/k3s" server --token "$token" \
   --disable traefik,servicelb,metrics-server,local-storage --node-name node-a --node-ip $net.1 --advertise-address $net.1 --tls-san $net.1 \
   --node-label topology.kubernetes.io/zone=eu-1a --kube-apiserver-arg="admission-control-config-file=$vm/admission.yaml" \
   "${server[@]}" --write-kubeconfig "$KUBECONFIG" --write-kubeconfig-mode 644
