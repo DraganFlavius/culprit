@@ -995,6 +995,23 @@ mod tests {
     }
 
     #[test]
+    fn the_agent_is_billed_once_even_if_no_sample_hit_it() {
+        let win = Window {
+            agent_cpu_seconds: 2.0,
+            ..win()
+        };
+        let mut pod = workload(2.0, &[]);
+        pod.name = "culprit/culprit/agent".into();
+        pod.processes = BTreeMap::from([(win.agent_tgid, Process::default())]);
+        let all = [workload(60.0, &[("a", 100)]), pod];
+        let r = analyze(&cfg(), &win, &all, &Known::default());
+        let cpu: f64 = r.workloads.iter().map(|w| w.cpu_usd_month).sum();
+        let whole = cpu + r.agent_usd_month + r.idle_usd_month;
+        assert!((whole - r.node_usd_month).abs() < 1e-9);
+        assert_eq!(r.workloads.len(), 1, "nothing is left for its pod");
+    }
+
+    #[test]
     fn function_costs_sum_to_the_exact_container_cost() {
         let r = run(workload(60.0, &[("a", 75), ("b", 25)]), None);
         let w = &r.workloads[0];

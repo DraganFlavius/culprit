@@ -123,6 +123,8 @@ pub struct Collector {
     evidence: HashMap<u32, Evidence>,
     symbols: Symbols,
     cluster: Option<Cluster>,
+    /// The cgroup of this process.
+    home: Option<u64>,
 }
 
 /// A pod's own cgroup, outside its containers: the container runtime's helpers.
@@ -219,8 +221,10 @@ impl Collector {
             evidence: HashMap::new(),
             symbols: Symbols::new(java_names),
             cluster,
+            home: None,
         };
         c.scan_cgroups();
+        c.home = home(&c.cgroups, std::process::id());
         // Usage before our start is not ours to report. A cgroup that appears
         // later has no entry here, so all of its usage counts.
         for (id, path) in &c.cgroups {
@@ -361,6 +365,9 @@ impl Collector {
             });
             owner.function
         };
+        if ours {
+            self.home = Some(s.cgroup);
+        }
         let w = self.window.entry(s.cgroup).or_default();
         if s.kind == abi::SAMPLE_CPU {
             w.samples += s.weight;
@@ -457,6 +464,11 @@ impl Collector {
             p.sensitive.clone_from(&e.sensitive);
             p.bpf_loads = e.bpf_loads;
             p.connects.clone_from(&e.connects);
+        }
+        // Our own share is taken out of the workload that we are found in. We use so
+        // little that in some windows no sample hits us.
+        if let Some(w) = self.home.and_then(|id| self.window.get_mut(&id)) {
+            w.processes.entry(std::process::id()).or_default();
         }
         if let Some(c) = &mut self.cluster {
             c.refresh(false);
@@ -619,6 +631,15 @@ fn working_set(cgroup: &Path) -> Option<u64> {
     Some(used.saturating_sub(cache))
 }
 
+/// The cgroup that lists this process. In a container `/proc/self/cgroup` does not say.
+fn home(cgroups: &HashMap<u64, PathBuf>, pid: u32) -> Option<u64> {
+    let pid = pid.to_string();
+    let lists = |p: &PathBuf| fs::read_to_string(p.join("cgroup.procs")).unwrap_or_default();
+    let mut all = cgroups.iter();
+    all.find(|(_, p)| lists(p).lines().any(|l| l == pid))
+        .map(|(id, _)| *id)
+}
+
 /// Accounting in cgroups is hierarchical: takes out the children, so that nothing
 /// counts twice.
 fn own(cgroups: &HashMap<u64, PathBuf>, total: &HashMap<&Path, u64>) -> Vec<(u64, u64)> {
@@ -735,6 +756,29 @@ mod tests {
         );
         assert!(is_system(ENDED) && is_system("system.slice"));
         assert!(!is_system("system.slice/shop.service"));
+    }
+
+    #[test]
+    fn the_agent_knows_its_own_cgroup_without_a_sample() {
+        let me = std::process::id();
+        let dir = std::env::temp_dir().join(format!("culprit-home-{me}"));
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        for (d, pids) in [(&a, format!("1{me}\n")), (&b, format!("1\n{me}\n"))] {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("cgroup.procs"), pids).unwrap();
+        }
+        let found = home(&HashMap::from([(1, a), (2, b), (3, dir.join("gone"))]), me);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, Some(2));
+
+        let mut c = Collector::new(None, false);
+        c.home = found;
+        c.window = HashMap::from([(2, Workload::default()), (4, Workload::default())]);
+        let ws = c.take_window(&cfg());
+        let ours: Vec<bool> = ws.iter().map(|w| w.processes.contains_key(&me)).collect();
+        assert_eq!(ours, [true, false]);
+        // Nothing appears that was not there.
+        assert!(c.take_window(&cfg()).is_empty());
     }
 
     #[test]

@@ -16,6 +16,7 @@ For managed and mixed clusters.
 - **Memory has a limit** where proxies talk to ever new addresses and jobs have ever new names.
 - **No alarm for the first container after a quiet hour.** Newer versions of runc load small eBPF programs of their own.
 - **Opened secrets are known by where they are**, not by the name that was asked for: a relative path, a link or `/proc/PID/root` no longer hides them, and looking for a file that does not exist no longer counts. `risk.sensitive_paths` takes the real place of a file, after links; `/var/run` and the dated directories of Kubernetes volumes are taken care of.
+- **The agent is billed once.** In a window in which no sample hit it, which happens because it uses so little, it appeared as itself and once more as its own pod.
 - **`(ended pods)`** replaces names such as `kubepods.slice/kubepods-besteffort.slice` for what pods used in their last seconds, and is never reported as a regression.
 - **Loaded eBPF programs** are read from the kernel's copy of the request, so the type can no longer be hidden.
 - **Chart:** leaves out Windows, Fargate and virtual nodes, brings the quota that GKE asks for and the role binding that OpenShift asks for, and mounts one host path less.
