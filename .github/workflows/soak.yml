@@ -1,0 +1,32 @@
+name: Soak
+on:
+  schedule:
+    - cron: "43 1 * * 6"
+  workflow_dispatch:
+    inputs:
+      minutes: { description: How long, default: "300" }
+  pull_request:
+    paths: [.github/workflows/soak.yml, "e2e/soak/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: soak-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  soak:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang libbpf-dev
+      - run: make build
+      - name: Hours on a restless machine
+        run: sudo e2e/soak/run.py target/release/culprit "$MINUTES"
+        env: { MINUTES: "${{ inputs.minutes || (github.event_name == 'pull_request' && '90' || '300') }}" }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: soak, path: "target/soak/*.csv\ntarget/soak/agent.log\ntarget/soak/state/report.json", retention-days: 30 }

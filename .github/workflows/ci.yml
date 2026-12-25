@@ -122,6 +122,18 @@ jobs:
         if: always()
         with: { name: "two-nodes-${{ matrix.network }}", path: "target/cluster\ntarget/node-b/console.log", retention-days: 14 }
 
+  scale:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: One agent in a cluster of 5,000 nodes and 15,000 pods
+        run: e2e/scale/run.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: scale, path: "target/scale\n!target/scale/kubeconfig", retention-days: 14 }
+
   rhel-node:
     runs-on: ubuntu-24.04
     timeout-minutes: 45

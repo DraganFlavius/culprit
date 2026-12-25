@@ -31,7 +31,7 @@ cleanup() {
   status=$?
   if [ $status != 0 ]; then
     kubectl get nodes -o wide || true; sudo journalctl -u culprit-k3s --no-pager | tail -20 || true
-    in_vm sudo journalctl -u k3s-agent --no-pager 2>/dev/null | tail -20 || true; tail -20 "$vm/console.log" || true
+    in_vm sudo journalctl -u k3s-agent --no-pager -o cat 2>/dev/null | grep -v "network not ready" | cut -c1-300 | tail -60 || true; tail -20 "$vm/console.log" || true
   fi
   kill %1 2>/dev/null || true
   sudo systemctl stop culprit-k3s 2>/dev/null || true
@@ -113,4 +113,7 @@ for cidrs in ('["10.0.1.0/24"]', '["10.0.2.0/24", "10.0.3.0/24"]'):
 node, rest = sheet.split("\n[internet]", 1)
 print(node + '\n[[node.type]]\nlabels = { pool = "spot" }\nhourly_usd = 0.0374\nmemory_usd_per_gib_hour = 0.0015\n\n[internet]' + rest)
 P
+# The virtual machine runs on node A, in the service that starts this job, and is busier
+# while the shop is.
+NOT_THE_CLUSTER=$(sed -n "s|^0::/||p" /proc/self/cgroup) \
 SHOP_IMAGE=shop:1 PRICES=$vm/prices.toml HELM_ARGS="--set image.repository=culprit --set image.tag=e2e --set resources.limits.cpu=500m" e2e/cluster/run.sh

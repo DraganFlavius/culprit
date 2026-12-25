@@ -1,0 +1,83 @@
+# The test on Amazon EKS. Started by hand, because it costs money: well below one dollar.
+# e2e/cloud/README.md says how to prepare the account.
+name: EKS
+on:
+  workflow_dispatch:
+    inputs:
+      region: { description: The region of the stack culprit-test, default: eu-central-1 }
+      kubernetes: { description: "Kubernetes version, such as 1.36; empty: the default of EKS", default: "" }
+
+permissions:
+  contents: read
+
+concurrency: { group: eks }
+
+env:
+  IMAGE: ghcr.io/draganflavius/culprit-ci
+  AWS_REGION: ${{ inputs.region }}
+  AWS_TEST_ROLE: ${{ vars.AWS_TEST_ROLE }}
+
+jobs:
+  # Both halves are built on machines of their own kind, as for a release.
+  image:
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, os: ubuntu-24.04 }
+          - { arch: arm64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions: { contents: read, packages: write }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker build -q -t "$IMAGE:agent-$GITHUB_RUN_ID-$ARCH" .
+          docker build -q -t "$IMAGE:shop-$GITHUB_RUN_ID-$ARCH" e2e/workloads
+          docker push -q "$IMAGE:agent-$GITHUB_RUN_ID-$ARCH"
+          docker push -q "$IMAGE:shop-$GITHUB_RUN_ID-$ARCH"
+        env: { TOKEN: "${{ github.token }}", ARCH: "${{ matrix.arch }}" }
+
+  test:
+    needs: image
+    runs-on: ubuntu-24.04
+    environment: aws
+    timeout-minutes: 75
+    permissions: { contents: read, packages: write, id-token: write }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: One image for both architectures
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for i in agent shop; do
+            docker buildx imagetools create -t "$IMAGE:$i-$GITHUB_RUN_ID" "$IMAGE:$i-$GITHUB_RUN_ID-amd64" "$IMAGE:$i-$GITHUB_RUN_ID-arm64"
+          done
+        env: { TOKEN: "${{ github.token }}" }
+      - run: e2e/cloud/eks.sh login
+      - run: e2e/cloud/eks.sh up
+        env: { VERSION: "${{ inputs.kubernetes }}" }
+      - run: e2e/cloud/eks.sh test
+        env:
+          SHOP_IMAGE: ${{ env.IMAGE }}:shop-${{ github.run_id }}
+          HELM_ARGS: --set image.repository=${{ env.IMAGE }} --set image.tag=agent-${{ github.run_id }}
+          PULL_SECRET: /home/runner/.docker/config.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: eks, path: "target/cluster\ntarget/eks/prices.toml", retention-days: 30 }
+
+  # On a machine of its own, so that it also runs if the test was cancelled or its
+  # machine died.
+  delete:
+    needs: test
+    if: always()
+    runs-on: ubuntu-24.04
+    environment: aws
+    timeout-minutes: 40
+    permissions: { contents: read, id-token: write }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: e2e/cloud/eks.sh login
+      - run: e2e/cloud/eks.sh down
