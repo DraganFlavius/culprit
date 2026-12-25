@@ -1,0 +1,27 @@
+{{- /* What single platforms ask for before they let the agent run. */}}
+{{- if hasPrefix "system-" .Values.priorityClassName }}
+# GKE, and whoever limits these classes, admits them only in namespaces with a quota
+# for them. Elsewhere it changes nothing.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: {{ .Release.Name }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  hard: { pods: "100000" }
+  scopeSelector:
+    matchExpressions:
+      - { scopeName: PriorityClass, operator: In, values: [{{ .Values.priorityClassName }}] }
+{{- end }}
+{{- if .Capabilities.APIVersions.Has "security.openshift.io/v1" }}
+---
+# OpenShift decides by service account who may use the host's namespaces and paths.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ .Release.Name }}-scc
+  namespace: {{ .Release.Namespace }}
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: "system:openshift:scc:privileged" }
+subjects:
+  - { kind: ServiceAccount, name: {{ .Release.Name }}, namespace: {{ .Release.Namespace }} }
+{{- end }}
