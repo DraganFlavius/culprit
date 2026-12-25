@@ -50,7 +50,7 @@ for name, r in incident.items():
     used = q["overhead"]["probes_percent"] + q["overhead"]["daemon_percent"]
     check("the agent stays below its budget", used < 1, f"{used:.2f}% of the node, {q['overhead']['level']}")
     check("no process is hidden from it, nothing was lost", q["hidden_processes"] == 0 and not q["lost"], (q["hidden_processes"], q["lost"]))
-    bare = [w["name"] for w in r["workloads"] if w["name"].startswith(("pod ", "cgroup:")) or "/kubepods" in w["name"]]
+    bare = [w["name"] for w in r["workloads"] if w["name"].startswith(("pod ", "cgroup:")) or "kubepods" in w["name"]]
     check("every container has a name", not bare, bare)
 
 want = {A: {"cache/cache", "sessions/worker", "backup/worker", "reports/worker", "checkout/api"}, B: {"archive/store", "web/web"}}

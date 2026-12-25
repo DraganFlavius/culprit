@@ -38,7 +38,7 @@ idle_usd = cpu_usd    × (node_vCPUs / used_vCPUs − 1)
          + memory_usd × (node_GiB / used_GiB − 1)
 ```
 
-The kernel's own memory belongs to no workload and counts as idle. For every window, `cpu_usd + memory_usd + idle_usd` over all exported rows is the price of the node. Two rows make that complete: `(culprit)` for the agent itself and `(small workloads)` for everything too small to list. The tests check this sum.
+The kernel's own memory belongs to no workload and counts as idle. For every window, `cpu_usd + memory_usd + idle_usd` over all exported rows is the price of the node. Two rows make that complete: `(culprit)` for the agent itself and `(small workloads)` for everything too small to list. `(ended pods)` is what pods used in their last seconds, between the last reading and their end; readings are five seconds apart. The tests check this sum.
 
 ## Network
 

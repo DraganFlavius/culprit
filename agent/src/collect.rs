@@ -131,12 +131,19 @@ const POD_RUNTIME: &str = "(pod)";
 const OVERLOOKED: u8 = 10;
 /// Kernel threads, and whatever else is in no service and no container.
 const HOST: &str = "(host)";
+/// What pods used between our last reading and their end. Only the cgroup above them
+/// still knows it.
+const ENDED: &str = "(ended pods)";
 
 /// Whether a workload is part of the machine, not somebody's application: it gets
 /// busy with every container that starts, or with what a person who is logged in
-/// types, and nobody can roll it back.
+/// types, and nobody can roll it back. A slice has no process of its own: what it used
+/// itself is from services that have ended.
 pub fn is_system(workload: &str) -> bool {
-    workload == HOST || starts_containers(workload) || is_login(workload)
+    matches!(workload, HOST | ENDED)
+        || workload.ends_with(".slice")
+        || starts_containers(workload)
+        || is_login(workload)
 }
 
 /// `user.slice/user-1000.slice/session-8.scope`. Services of a user are not meant:
@@ -144,6 +151,16 @@ pub fn is_system(workload: &str) -> bool {
 fn is_login(workload: &str) -> bool {
     let last = workload.rsplit('/').next().unwrap_or(workload);
     workload.starts_with("user.slice/") && last.starts_with("session-") && last.ends_with(".scope")
+}
+
+/// The name of a cgroup that belongs to no pod, by its path.
+fn outside_pods(path: &str) -> String {
+    let of_pods = |part: &str| part == "kubepods" || part.ends_with("kubepods.slice");
+    match path {
+        "" => HOST.into(),
+        _ if path.split('/').any(of_pods) => ENDED.into(),
+        _ => path.into(),
+    }
 }
 
 pub fn starts_containers(workload: &str) -> bool {
@@ -469,15 +486,7 @@ impl Collector {
         };
         let Some(p) = parse_cgroup_path(&path.to_string_lossy()) else {
             let rel = path.strip_prefix(cgroup_root()).unwrap_or(path);
-            let host = rel.as_os_str().is_empty();
-            return (
-                if host {
-                    HOST.into()
-                } else {
-                    rel.to_string_lossy().into_owned()
-                },
-                None,
-            );
+            return (outside_pods(&rel.to_string_lossy()), None);
         };
         let id = p.container_id.unwrap_or_default();
         match self.cluster.as_mut().and_then(|c| c.find(&p.pod_uid, &id)) {
@@ -707,6 +716,25 @@ mod tests {
         (0..=OVERLOOKED).for_each(|_| c.account_cpu());
         assert!(c.cpu_last.is_empty());
         assert_eq!(c.name(1), c.name(2));
+    }
+
+    #[test]
+    fn what_ended_pods_used_has_a_name_and_is_no_regression() {
+        for path in [
+            "kubepods.slice",
+            "kubepods.slice/kubepods-besteffort.slice",
+            "kubepods/burstable",
+            "kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-burstable.slice",
+        ] {
+            assert_eq!(outside_pods(path), ENDED, "{path}");
+        }
+        assert_eq!(outside_pods(""), HOST);
+        assert_eq!(
+            outside_pods("system.slice/cron.service"),
+            "system.slice/cron.service"
+        );
+        assert!(is_system(ENDED) && is_system("system.slice"));
+        assert!(!is_system("system.slice/shop.service"));
     }
 
     #[test]
