@@ -870,10 +870,12 @@ int BPF_PROG(cr_open, int dfd, struct filename___cr *name)
 }
 
 // Every program that is loaded passes the verifier, which has the kernel's own copy of
-// the request. In the caller's memory another thread could change the type.
-SEC("fentry/bpf_check")
-int BPF_PROG(cr_bpf, void *prog, const __u32 *attr) // attr begins with the type
+// the request. In the caller's memory another thread could change the type. A kprobe,
+// because Linux 5.15 has no fentry for a function that takes a struct by value.
+SEC("kprobe/bpf_check")
+int cr_bpf(struct pt_regs *ctx)
 {
+	const __u32 *attr = (void *)PT_REGS_PARM2(ctx); // begins with the type
 	__u32 tgid = bpf_get_current_pid_tgid() >> 32;
 	__u32 type = 0;
 	struct Signal *s;

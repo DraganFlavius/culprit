@@ -208,30 +208,32 @@ impl Probes {
                 .with_context(|| format!("load {name}"))?;
             p.attach().with_context(|| format!("attach {tp}"))?;
         }
-        self.watch("cr_open", &["do_file_open", "do_filp_open"], "opened files")?;
-        self.watch("cr_bpf", &["bpf_check"], "loaded eBPF programs")
-    }
-
-    /// Attaches to the first of these kernel functions that there is. They are no
-    /// interface and one was renamed already: one signal less is no reason to
-    /// measure nothing.
-    fn watch(&mut self, program: &str, functions: &[&str], what: &str) -> Result<()> {
+        // These functions are no interface, and one was renamed already: one signal
+        // less is no reason to measure nothing.
         let p: &mut FEntry = self
             .bpf
-            .program_mut(program)
-            .with_context(|| program.to_string())?
+            .program_mut("cr_open")
+            .context("cr_open")?
             .try_into()?;
-        for f in functions {
-            match p.load(f, &self.btf) {
-                Ok(()) => return p.attach().map(drop).with_context(|| format!("attach {f}")),
-                Err(ProgramError::Btf(_)) => {}
-                Err(e) => return Err(e).with_context(|| format!("load {program}")),
+        match p
+            .load("do_file_open", &self.btf)
+            .or_else(|_| p.load("do_filp_open", &self.btf))
+        {
+            Ok(()) => p.attach().map(drop).context("attach cr_open")?,
+            Err(ProgramError::Btf(e)) => {
+                eprintln!("culprit: opened files are not watched on this kernel: {e}");
             }
+            Err(e) => return Err(e).context("load cr_open"),
         }
-        eprintln!(
-            "culprit: {what} are not watched on this kernel: it has no {}",
-            functions.join(" or ")
-        );
+        let p: &mut KProbe = self
+            .bpf
+            .program_mut("cr_bpf")
+            .context("cr_bpf")?
+            .try_into()?;
+        p.load().context("load cr_bpf")?;
+        if let Err(e) = p.attach("bpf_check", 0) {
+            eprintln!("culprit: loaded eBPF programs are not watched on this kernel: {e}");
+        }
         Ok(())
     }
 
