@@ -12,12 +12,13 @@ The workflow [`EKS`](../../.github/workflows/eks.yml) creates a cluster, runs th
 2. Stack name: `culprit-test`. Enter your address for the budget alarm. Confirm that the stack may create IAM roles.
 3. When it is done, copy the output `TestRole`.
 4. In the repository: *Settings* → *Secrets and variables* → *Actions* → *Variables* → *New repository variable*, `AWS_TEST_ROLE` with that value. It is a name, not a secret.
+5. *Settings* → *Environments* → *New environment* `aws`, and under *Deployment branches and tags* allow `main` only. AWS trusts this environment, and this step says who gets into it.
 
 **Run it:** *Actions* → *EKS* → *Run workflow*. It takes 40 to 50 minutes.
 
-**What it costs.** $0.10 an hour for the control plane and about $0.35 for three nodes and their addresses, so well below one dollar for a run. While no test runs the stack costs nothing. AWS sends a mail when half of the monthly limit (10 dollars) is spent. A new account gets credits that pay for hundreds of runs, if it is on the paid plan: the free plan does not offer every service.
+**What it costs.** $0.10 an hour for the control plane and about $0.35 for three nodes and their addresses, so well below one dollar for a run. While no test runs the stack costs nothing. AWS sends a mail when half of the monthly limit (10 dollars) is spent. The nodes need 4 vCPUs on demand and 2 at the spot price; a new account may use 5 of each. A new account gets credits that pay for hundreds of runs, if it is on the paid plan: the free plan does not offer every service.
 
-**What GitHub may do in the account.** There is no key to steal: AWS trusts the token of a run of this repository in the environment `aws`. The role manages EKS clusters whose name begins with `culprit-test`, and nothing else. It cannot start machines, change the network or touch IAM.
+**What GitHub may do in the account.** There is no key to steal: AWS trusts the token of a run of this repository in the environment `aws`, which only `main` can use. The role manages EKS clusters whose name begins with `culprit-test`, and nothing else. It cannot start machines, change the network or touch IAM.
 
 **If something is left behind:** the last job of the workflow fails and says so. `e2e/cloud/eks.sh down` in the AWS CloudShell deletes it.
 

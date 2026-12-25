@@ -2,7 +2,7 @@
 # Nothing in here costs money while no test runs: a network, three roles, a budget.
 #
 # The role that GitHub gets has no key. It can be used by the workflow of this one
-# repository only, on its main branch, and can do one thing: EKS clusters whose name
+# repository only, in the environment "aws", and can do one thing: EKS clusters whose name
 # begins with "culprit-test". It cannot start machines, change the network or touch
 # IAM. EKS starts the nodes, with a role that can be used for nothing else.
 AWSTemplateFormatVersion: "2010-09-09"
