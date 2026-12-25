@@ -30,9 +30,17 @@ resources:
   limits: { memory: 384Mi }
 
 priorityClassName: system-node-critical
+# Every Linux node, whatever its taints say.
 tolerations: [{ operator: Exists }]
-nodeSelector: {}
-affinity: {}
+nodeSelector: { kubernetes.io/os: linux }
+# But not where no pod of a DaemonSet can run: AWS Fargate and Azure virtual nodes.
+affinity:
+  nodeAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - { key: eks.amazonaws.com/compute-type, operator: NotIn, values: [fargate] }
+            - { key: type, operator: NotIn, values: [virtual-kubelet] }
 podLabels: {}
 podAnnotations: {}
 updateStrategy:

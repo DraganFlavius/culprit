@@ -1,0 +1,157 @@
+# Prepares an AWS account for the EKS test (see README.md). Create it once, by hand.
+# Nothing in here costs money while no test runs: a network, three roles, a budget.
+#
+# The role that GitHub gets has no key. It can be used by the workflow of this one
+# repository only, in the environment "aws", and can do one thing: EKS clusters whose name
+# begins with "culprit-test". It cannot start machines, change the network or touch
+# IAM. EKS starts the nodes, with a role that can be used for nothing else.
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Lets the culprit repository run its test on Amazon EKS
+
+Parameters:
+  Email:
+    Type: String
+    Description: Where AWS writes to when the tests cost more than expected
+    AllowedPattern: ".+@.+"
+  MonthlyLimitUSD:
+    Type: Number
+    Default: 10
+    Description: A mail comes at half of it and when it is reached. A test costs less than 1.
+  Subject:
+    Type: String
+    Default: repo:DraganFlavius@136763199/culprit@1508659869:environment:aws
+    Description: Who may use the role. Change it if you test a fork.
+  GitHubProvider:
+    Type: String
+    Default: ""
+    Description: ARN of the identity provider for token.actions.githubusercontent.com, if this account has one already
+
+Conditions:
+  NeedsProvider: !Equals [!Ref GitHubProvider, ""]
+
+Resources:
+  Provider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: NeedsProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+
+  # Two public subnets in two zones. No NAT gateway: that is what would cost money.
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.77.0.0/16
+      EnableDnsHostnames: true
+      Tags: [{ Key: Name, Value: culprit-test }]
+  Gateway:
+    Type: AWS::EC2::InternetGateway
+  GatewayInVpc:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: { VpcId: !Ref Vpc, InternetGatewayId: !Ref Gateway }
+  Routes:
+    Type: AWS::EC2::RouteTable
+    Properties: { VpcId: !Ref Vpc }
+  ToInternet:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayInVpc
+    Properties: { RouteTableId: !Ref Routes, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref Gateway }
+  SubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.77.0.0/19
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+  SubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.77.32.0/19
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+  RoutesOfA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref SubnetA, RouteTableId: !Ref Routes }
+  RoutesOfB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref SubnetB, RouteTableId: !Ref Routes }
+
+  ClusterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{ Effect: Allow, Principal: { Service: eks.amazonaws.com }, Action: "sts:AssumeRole" }]
+      ManagedPolicyArns: [!Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonEKSClusterPolicy"]
+  NodeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{ Effect: Allow, Principal: { Service: ec2.amazonaws.com }, Action: "sts:AssumeRole" }]
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonEKSWorkerNodePolicy"
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonEKS_CNI_Policy"
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonEC2ContainerRegistryPullOnly"
+
+  TestRole:
+    Type: AWS::IAM::Role
+    Properties:
+      MaxSessionDuration: 7200
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Federated: !If [NeedsProvider, !Ref Provider, !Ref GitHubProvider] }
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Ref Subject
+      Policies:
+        - PolicyName: clusters-named-culprit-test
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ["eks:*Cluster", "eks:*ClusterConfig", "eks:*Nodegroup", "eks:*Nodegroups", "eks:DescribeUpdate", "eks:*AccessEntry", "eks:*AccessEntries", "eks:TagResource"]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:eks:${AWS::Region}:${AWS::AccountId}:cluster/culprit-test*"
+                  - !Sub "arn:${AWS::Partition}:eks:${AWS::Region}:${AWS::AccountId}:nodegroup/culprit-test*/*"
+                  - !Sub "arn:${AWS::Partition}:eks:${AWS::Region}:${AWS::AccountId}:access-entry/culprit-test*/*"
+              - Effect: Allow
+                Action: ["iam:PassRole", "iam:GetRole", "iam:ListAttachedRolePolicies"]
+                Resource: [!GetAtt ClusterRole.Arn, !GetAtt NodeRole.Arn]
+              # The first cluster of an account makes AWS create the roles of the service.
+              - Effect: Allow
+                Action: iam:CreateServiceLinkedRole
+                Resource: "*"
+                Condition: { StringLike: { "iam:AWSServiceName": ["eks.amazonaws.com", "eks-nodegroup.amazonaws.com", "spot.amazonaws.com", "autoscaling.amazonaws.com"] } }
+              - Effect: Allow
+                Action: cloudformation:DescribeStacks
+                Resource: !Ref AWS::StackId
+              # Reading, for the test and for deploy/price-sheet.py.
+              - Effect: Allow
+                Action: ["eks:ListClusters", "eks:DescribeClusterVersions", "ec2:DescribeInstances", "ec2:DescribeSubnets", "ec2:DescribeVpcs", "ec2:DescribeSecurityGroups",
+                         "ec2:DescribeSpotPriceHistory", "ec2:DescribeInstanceTypes", "ec2:DescribeInstanceTypeOfferings", "pricing:GetProducts"]
+                Resource: "*"
+
+  Budget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget: { BudgetType: COST, TimeUnit: MONTHLY, BudgetLimit: { Amount: !Ref MonthlyLimitUSD, Unit: USD } }
+      NotificationsWithSubscribers:
+        - Notification: { NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 50 }
+          Subscribers: [{ SubscriptionType: EMAIL, Address: !Ref Email }]
+        - Notification: { NotificationType: FORECASTED, ComparisonOperator: GREATER_THAN, Threshold: 100 }
+          Subscribers: [{ SubscriptionType: EMAIL, Address: !Ref Email }]
+
+Outputs:
+  TestRole:
+    Description: Give this to the repository as the variable AWS_TEST_ROLE
+    Value: !GetAtt TestRole.Arn
+  ClusterRole: { Value: !GetAtt ClusterRole.Arn }
+  NodeRole: { Value: !GetAtt NodeRole.Arn }
+  SubnetA: { Value: !Ref SubnetA }
+  SubnetB: { Value: !Ref SubnetB }

@@ -10,7 +10,10 @@ use std::{
 use anyhow::{Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-use crate::analyze::{grew, FunctionCost, Known, Report, TrafficCost, Verdict, WorkloadReport};
+use crate::{
+    analyze::{grew, FunctionCost, Known, Report, TrafficCost, Verdict, WorkloadReport},
+    collect::MANY_PEERS,
+};
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct Baseline {
@@ -47,22 +50,23 @@ const DAY: u64 = 24 * 3600;
 const RETURNED: u64 = DAY;
 /// A workload that is gone for this long is forgotten.
 const FORGET: u64 = 30 * DAY;
+/// Jobs with a new name each time would fill the memory in less than that.
+const MOST: usize = 2000;
 
 /// What a window has taught.
 #[derive(Default)]
 pub struct Lesson {
-    /// Something has to be saved.
+    /// Something has to be saved some time.
     pub changed: bool,
+    /// A workload is known well enough to be compared from now on.
+    pub learned: bool,
     /// Workloads whose level counts as normal from now on, and its dollars a month.
     pub accepted: Vec<(String, f64)>,
 }
 
 /// A saved report, used as the reference for a one-shot run.
-pub fn known(r: &Report) -> Known {
-    r.workloads
-        .iter()
-        .map(|w| (w.name.clone(), w.clone()))
-        .collect()
+pub fn known(r: &Report) -> Known<'_> {
+    r.workloads.iter().map(|w| (w.name.as_str(), w)).collect()
 }
 
 impl Baseline {
@@ -99,6 +103,8 @@ impl Baseline {
                     seen: now,
                     shift: None,
                 });
+            let complete = |l: &Learned| (l.windows >= need, l.traffic_windows >= need);
+            let before = complete(l);
             let pause = now.saturating_sub(std::mem::replace(&mut l.seen, now));
             if l.windows >= need && accept > 0 {
                 if let Some(usd) = follow(l, w, now, pause, need, accept) {
@@ -117,6 +123,7 @@ impl Baseline {
                 lesson.changed = true;
             }
             settle(&mut l.mean, l.traffic_windows >= need);
+            lesson.learned |= complete(l) != before;
         }
         self.workloads.retain(|_, l| {
             if l.seen == 0 {
@@ -124,16 +131,35 @@ impl Baseline {
             }
             now.saturating_sub(l.seen) < FORGET
         });
+        self.make_room(need);
         lesson.changed |= !lesson.accepted.is_empty();
+        lesson.learned |= !lesson.accepted.is_empty();
         lesson
     }
 
+    /// Forgets first what was never watched to the end, and of that the oldest.
+    fn make_room(&mut self, need: u32) {
+        let over = self.workloads.len().saturating_sub(MOST);
+        if over == 0 {
+            return;
+        }
+        let mut all: Vec<(bool, u64, String)> = self
+            .workloads
+            .iter()
+            .map(|(name, l)| (l.windows >= need, l.seen, name.clone()))
+            .collect();
+        all.sort_unstable();
+        for (_, _, name) in all.into_iter().take(over) {
+            self.workloads.remove(&name);
+        }
+    }
+
     /// Only workloads we have watched long enough.
-    pub fn known(&self, need: u32) -> Known {
+    pub fn known(&self, need: u32) -> Known<'_> {
         self.workloads
             .iter()
             .filter(|(_, l)| l.windows >= need)
-            .map(|(n, l)| (n.clone(), l.mean.clone()))
+            .map(|(n, l)| (n.as_str(), &l.mean))
             .collect()
     }
 
@@ -263,7 +289,14 @@ fn blend_cpu(m: &mut WorkloadReport, w: &WorkloadReport, n: f64) {
         }
     }
     m.known_exes.extend(w.known_exes.iter().cloned());
-    m.known_peers.extend(w.known_peers.iter().cloned());
+    let room = MANY_PEERS.saturating_sub(m.known_peers.len());
+    let new: Vec<String> = w
+        .known_peers
+        .difference(&m.known_peers)
+        .take(room)
+        .cloned()
+        .collect();
+    m.known_peers.extend(new);
     m.known_habits.extend(w.known_habits.iter().cloned());
 }
 
@@ -336,6 +369,30 @@ mod tests {
         }
         assert!((b.known(3)["w"].usd_month - 20.0).abs() < 1e-9);
         assert_eq!(b.learning(3), 0);
+    }
+
+    #[test]
+    fn jobs_with_a_new_name_each_time_do_not_fill_the_memory() {
+        let mut b = Baseline::default();
+        let mut at = |time: u64, name: &str| {
+            let mut r = report(name, 1.0, "/a", "normal");
+            r.unix_time = time;
+            b.observe(&r, 2, 0)
+        };
+        assert!(!at(1, "shop/api").learned);
+        assert!(at(2, "shop/api").learned);
+        assert!(!at(3, "shop/api").learned);
+        for i in 0..3000 {
+            at(10 + i, &format!("ci/runner-{i}"));
+        }
+        assert_eq!(b.workloads.len(), MOST);
+        assert!(
+            b.known(2).contains_key("shop/api"),
+            "what is known goes last"
+        );
+        assert!(
+            b.workloads.contains_key("ci/runner-2999") && !b.workloads.contains_key("ci/runner-5")
+        );
     }
 
     #[test]

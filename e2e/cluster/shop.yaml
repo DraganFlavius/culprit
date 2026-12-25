@@ -1,0 +1,105 @@
+# A shop on two nodes, A and B, in two zones if the cluster has them. Every program is
+# from e2e/workloads and does the same amount of work all the time.
+# run.sh fills in __A__, __B__, __IMAGE__ and __UNIT__.
+apiVersion: v1
+kind: Namespace
+metadata: { name: culprit-test, labels: { pod-security.kubernetes.io/enforce: privileged } }
+---
+# What the shop sends to 203.0.113.50 is internet traffic by its address, but ends here.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: { name: outside, namespace: culprit-test }
+spec:
+  selector: { matchLabels: { app: outside } }
+  template:
+    metadata: { labels: { app: outside } }
+    spec:
+      hostNetwork: true
+      tolerations: [{ operator: Exists }]
+      nodeSelector: { culprit-test: "yes" }
+      containers:
+        - name: sink
+          image: __IMAGE__
+          command: ["loads", "outside", "203.0.113.50"]
+          securityContext: { capabilities: { add: [NET_ADMIN] } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: archive, namespace: culprit-test }
+spec: { selector: { app: archive }, ports: [{ port: 9000 }] }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: cache, namespace: culprit-test }
+spec: { selector: { app: cache }, ports: [{ port: 6379, targetPort: 9000 }] }
+---
+# On the other node: whatever goes there crosses the zone.
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: archive, namespace: culprit-test }
+spec:
+  selector: { matchLabels: { app: archive } }
+  template:
+    metadata: { labels: { app: archive } }
+    spec: { nodeName: __B__, terminationGracePeriodSeconds: 0, containers: [{ name: store, image: "__IMAGE__", command: ["loads", "sink"] }] }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: cache, namespace: culprit-test }
+spec:
+  selector: { matchLabels: { app: cache } }
+  template:
+    metadata: { labels: { app: cache } }
+    spec: { nodeName: __A__, terminationGracePeriodSeconds: 0, containers: [{ name: cache, image: "__IMAGE__", command: ["loads", "sink"] }] }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: sessions, namespace: culprit-test }
+spec:
+  selector: { matchLabels: { app: sessions } }
+  template:
+    metadata: { labels: { app: sessions } }
+    spec: { nodeName: __A__, terminationGracePeriodSeconds: 0, containers: [{ name: worker, image: "__IMAGE__", command: ["loads", "reports", "9999", "$(CACHE_SERVICE_HOST)", "6379"] }] }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: backup, namespace: culprit-test }
+spec:
+  selector: { matchLabels: { app: backup } }
+  template:
+    metadata: { labels: { app: backup } }
+    spec: { nodeName: __A__, terminationGracePeriodSeconds: 0, containers: [{ name: worker, image: "__IMAGE__", command: ["loads", "reports", "9999", "$(ARCHIVE_SERVICE_HOST)", "9000"] }] }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: reports, namespace: culprit-test }
+spec:
+  selector: { matchLabels: { app: reports } }
+  template:
+    metadata: { labels: { app: reports } }
+    spec: { nodeName: __A__, terminationGracePeriodSeconds: 0, containers: [{ name: worker, image: "__IMAGE__", command: ["loads", "reports", "9999", "203.0.113.50"] }] }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: checkout, namespace: culprit-test }
+spec:
+  selector: { matchLabels: { app: checkout } }
+  template:
+    metadata: { labels: { app: checkout } }
+    spec:
+      nodeName: __A__
+      terminationGracePeriodSeconds: 0
+      containers: [{ name: api, image: "__IMAGE__", env: [{ name: UNIT, value: "__UNIT__" }], command: ["checkout", "v1", "9999"] }]
+---
+# The attack happens on the other node.
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: web, namespace: culprit-test }
+spec:
+  selector: { matchLabels: { app: web } }
+  template:
+    metadata: { labels: { app: web } }
+    spec:
+      nodeName: __B__
+      terminationGracePeriodSeconds: 0
+      containers: [{ name: web, image: "__IMAGE__", env: [{ name: UNIT, value: "__UNIT__" }], command: ["loads", "frontend", "9999"] }]

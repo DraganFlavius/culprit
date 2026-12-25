@@ -69,6 +69,13 @@ prometheus = (out / "prometheus.txt").read_text()
 sums = [float(l.rsplit(" ", 1)[1]) for l in prometheus.splitlines() if re.match(r"culprit_workload_cost\w*\{", l) and 'type="network"' not in l]
 check("Prometheus: running totals of the same bill", sums and abs(sum(sums) / sum(otlp.values()) - 1) < 1e-3, f"${sum(sums):.6f} of ${sum(otlp.values()):.6f}")
 
+# A dashboard with a name that nothing exports is an empty dashboard.
+root = pathlib.Path(__file__).resolve().parents[2]
+asked = (root / "deploy/grafana/culprit.json").read_text() + (root / "deploy/prometheus/alerts.yaml").read_text()
+wanted = set(re.findall(r"\b(?:culprit|k8s|code)_[a-z_]+", asked))
+there = set(re.findall(r"^\w+", prometheus, re.M)) | set(re.findall(r"[{,](\w+)=", prometheus))
+check("Grafana and the alerts ask for names that exist", len(wanted) >= 10 and wanted <= there, sorted(wanted - there) or f"{len(wanted)} names")
+
 said = (out / "agent.err").read_text()
 check("both were down at first, nothing was refused", said.count("retrying") >= 2 and "refused:" not in said and "were refused" not in said)
 check("no secret in the log", "secret" not in said)

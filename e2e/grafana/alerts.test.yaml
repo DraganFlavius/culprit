@@ -1,0 +1,62 @@
+# promtool test rules: every alert when it should, and not when it should not.
+rule_files: [../../deploy/prometheus/alerts.yaml]
+evaluation_interval: 5m
+tests:
+  - name: an attack, and a weak signal elsewhere
+    interval: 1m
+    input_series:
+      - { series: 'culprit_workload_risk_score_ratio{k8s_cluster_name="c", k8s_node_name="a", culprit_workload="shop/web/web"}', values: "0x20 100x10" }
+      - { series: 'culprit_workload_risk_score_ratio{k8s_cluster_name="c", k8s_node_name="a", culprit_workload="shop/api/api"}', values: "50x30" }
+    alert_rule_test:
+      - { eval_time: 15m, alertname: CulpritSuspiciousProcess, exp_alerts: [] }
+      - eval_time: 25m
+        alertname: CulpritSuspiciousProcess
+        exp_alerts:
+          - exp_labels: { severity: critical, k8s_cluster_name: c, k8s_node_name: a, culprit_workload: shop/web/web }
+            exp_annotations:
+              summary: "shop/web/web on a runs something that looks like an attack (100/100)"
+              description: "The finding in the agent's log lists the reasons: kubectl -n culprit logs -l app.kubernetes.io/name=culprit | grep suspicious_process"
+  - name: a node whose agent is silent, and one that is gone for long
+    interval: 1m
+    input_series:
+      - { series: 'culprit_agent_overhead_percent{k8s_cluster_name="c", k8s_node_name="silent"}', values: "0.1x30 _x600" }
+      - { series: 'culprit_agent_overhead_percent{k8s_cluster_name="c", k8s_node_name="well"}', values: "0.1x700" }
+    alert_rule_test:
+      - { eval_time: 30m, alertname: CulpritAgentSilent, exp_alerts: [] }
+      - eval_time: 60m
+        alertname: CulpritAgentSilent
+        exp_alerts:
+          - exp_labels: { severity: warning, k8s_cluster_name: c, k8s_node_name: silent }
+            exp_annotations:
+              summary: "Nobody measures silent any more"
+              description: "If the node still exists, look at its pod in the namespace of culprit. This ends by itself six hours after a node is gone."
+      - { eval_time: 420m, alertname: CulpritAgentSilent, exp_alerts: [] }
+  - name: an agent over its budget
+    interval: 1m
+    input_series:
+      - { series: 'culprit_agent_overhead_percent{k8s_cluster_name="c", k8s_node_name="busy"}', values: "2x200" }
+      - { series: 'culprit_agent_overhead_percent{k8s_cluster_name="c", k8s_node_name="well"}', values: "0.1x200" }
+    alert_rule_test:
+      - eval_time: 90m
+        alertname: CulpritAgentOverBudget
+        exp_alerts:
+          - exp_labels: { severity: warning, k8s_cluster_name: c, k8s_node_name: busy }
+            exp_annotations:
+              summary: "The agent uses 2.00% of busy"
+              description: "It counts less exactly to come back below budget_percent. If you allow it more, raise the limit here too."
+  # 0.05 dollars in ten minutes are 219 a month. One doubles after a week, one does not,
+  # and one doubles but is cheap.
+  - name: a workload that costs more than a week ago
+    interval: 10m
+    input_series:
+      - { series: 'culprit_workload_cost_total{k8s_cluster_name="c", culprit_workload="grew", culprit_cost_type="cpu"}', values: "0+0.05x1008 50.5+0.1x100" }
+      - { series: 'culprit_workload_cost_total{k8s_cluster_name="c", culprit_workload="same", culprit_cost_type="cpu"}', values: "0+0.05x1109" }
+      - { series: 'culprit_workload_cost_total{k8s_cluster_name="c", culprit_workload="cheap", culprit_cost_type="cpu"}', values: "0+0.005x1008 5.05+0.01x100" }
+    alert_rule_test:
+      - { eval_time: 160h, alertname: CulpritWorkloadCostsMore, exp_alerts: [] }
+      - eval_time: 180h
+        alertname: CulpritWorkloadCostsMore
+        exp_alerts:
+          - exp_labels: { severity: info, k8s_cluster_name: c, culprit_workload: grew }
+            exp_annotations:
+              summary: "grew costs $438 a month, half as much again as a week ago, and at least $50 more"

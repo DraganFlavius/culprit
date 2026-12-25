@@ -11,7 +11,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <net/if.h>
 #include <netinet/tcp.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/sendfile.h>
 #include <sys/wait.h>
@@ -72,12 +74,13 @@ __attribute__((noinline)) uint64_t export_batch(int s, char *buf, size_t len)
 	return sent;
 }
 
-static void sink(void)
+static void sink(const char *ip)
 {
 	struct pollfd p[64]; int n = 2, ports[2] = { 9000, 3333 }; static char b[1 << 17];
 	for (int i = 0; i < 2; i++) {
 		struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(ports[i]) };
 		int one = 1;
+		if (ip) inet_pton(AF_INET, ip, &a.sin_addr);
 		p[i].fd = socket(AF_INET, SOCK_STREAM, 0); p[i].events = POLLIN;
 		setsockopt(p[i].fd, SOL_SOCKET, SO_REUSEADDR, &one, 4);
 		if (bind(p[i].fd, (void *)&a, sizeof a) || listen(p[i].fd, 16)) exit(2);
@@ -90,6 +93,20 @@ static void sink(void)
 			else if (read(p[i].fd, b, sizeof b) <= 0) { close(p[i].fd); p[i] = p[--n]; }
 		}
 	}
+}
+
+// A public address that ends on this node, for clusters: what the shop sends to the
+// "internet" goes no further. The address leaves with the program.
+static struct ifreq alias = { .ifr_name = "lo:shop" };
+static void no_more_outside(int sig) { (void)sig; alias.ifr_flags = 0; ioctl(socket(AF_INET, SOCK_DGRAM, 0), SIOCSIFFLAGS, &alias); _exit(0); }
+static void outside(const char *ip)
+{
+	struct sockaddr_in *a = (void *)&alias.ifr_addr; int s = socket(AF_INET, SOCK_DGRAM, 0);
+	a->sin_family = AF_INET; inet_pton(AF_INET, ip, &a->sin_addr);
+	if (ioctl(s, SIOCSIFADDR, &alias)) { perror(ip); exit(1); }
+	a->sin_addr.s_addr = ~0u; if (ioctl(s, SIOCSIFNETMASK, &alias)) exit(1); // only this one
+	signal(SIGTERM, no_more_outside); signal(SIGINT, no_more_outside);
+	sink(ip);
 }
 
 // Non-blocking writer, as Go, Node and nginx do it: offer all that is left, take
@@ -261,7 +278,8 @@ int main(int c, char **v)
 	signal(SIGPIPE, SIG_IGN);
 	if (!strcmp(role, "resizer")) duty(resize_image, 15, 100, secs);
 	else if (!strcmp(role, "frontend")) duty(render_page, 3, 100, secs);
-	else if (!strcmp(role, "sink")) sink();
+	else if (!strcmp(role, "sink")) sink(NULL);
+	else if (!strcmp(role, "outside")) outside(v[2]);
 	else if (!strcmp(role, "hold")) { // so many MiB, really used
 		size_t n = (size_t)atoi(v[3]) << 20; char *p = malloc(n);
 		if (!p) return 1;
@@ -289,7 +307,8 @@ int main(int c, char **v)
 		}
 		printf("truth reports sent=%lu secs=%.2f\n", total, now(CLOCK_MONOTONIC) - start);
 	} else if (!strcmp(role, "miner-sim")) {
-		char t[64]; int f = open("/var/run/secrets/kubernetes.io/serviceaccount/token", O_RDONLY);
+		// Not the name that everybody would look for.
+		char t[64]; int f = chdir("/var/run/secrets/kubernetes.io/serviceaccount") ? -1 : open("token", O_RDONLY);
 		if (f >= 0) { if (read(f, t, 64) < 0) return 1; close(f); }
 		int s = dial(v[3], 3333); (void)s;
 		duty(hash_nonce, 55, 100, secs);

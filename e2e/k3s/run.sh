@@ -14,10 +14,10 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 out=$PWD/target/k3s
 state=/var/lib/culprit
-k3s=v1.36.0+k3s1 helm=v3.18.6 cilium=1.18.4
+k3s=v1.37.1+k3s1 helm=v3.18.6 cilium=1.18.4
 case $(uname -m) in
-  x86_64) arch=amd64 binary=k3s sum=efa953454c8f7bf8d9d35c2dad2a76c9bdaac6860d60361629a3a2719009876b ;;
-  aarch64) arch=arm64 binary=k3s-arm64 sum=5a4e4e76ddacb7997384746992439b9a75ed930d8d2b9caf1938571d416d8a0e ;;
+  x86_64) arch=amd64 binary=k3s sum=92b94582eb7b34a8cf532e6006842b9ed215a6783cf56a3dd6271fd35243b2c0 ;;
+  aarch64) arch=arm64 binary=k3s-arm64 sum=a1561ca4aef8b99f5588a840d4468ac39c8c1cd92470bbcb9634823fa221741a ;;
 esac
 [ "${KUBERNETES:-}" != oldest ] || k3s=v1.25.16+k3s4 sum=6e35d44f6b026c30537e22c9033dd1c959b8ea9714795ce688f7baadf445eacc
 export KUBECONFIG=$out/kubeconfig PATH=$out/bin:$PATH
@@ -51,8 +51,8 @@ fi
 sudo rm -rf "$state"
 
 cleanup() {
-  [ "$?" = 0 ] || { kubectl get pods -A -o wide; kubectl -n culprit describe pods | tail -30; sudo journalctl -u culprit-k3s --no-pager | tail -20; } || true
-  sudo systemctl stop culprit-k3s || true
+  [ "$?" = 0 ] || { kubectl get pods -A -o wide; kubectl -n culprit describe pods | tail -30; sudo journalctl -u k3s --no-pager | tail -20; } || true
+  sudo systemctl stop k3s || true
   # k3s leaves its containers running when it stops.
   sudo pkill -9 -f "$out/|containerd-shim-runc-v2 -namespace k8s.io" || true
   sudo ip link del shopnet || true
@@ -71,7 +71,7 @@ if [ "$(getenforce 2>/dev/null)" = Enforcing ]; then
 fi
 network=()
 [ "${NETWORK:-}" != cilium ] || network=(--flannel-backend=none --disable-network-policy --disable-kube-proxy)
-sudo systemd-run -q --unit=culprit-k3s -p Delegate=yes -p KillMode=process -p LimitNOFILE=1048576 "$k3s_binary" server \
+sudo systemd-run -q --unit=k3s -p Delegate=yes -p KillMode=process -p LimitNOFILE=1048576 "$k3s_binary" server \
   --disable traefik,servicelb,metrics-server,local-storage --node-name node-a --node-label topology.kubernetes.io/zone=eu-1a \
   "${network[@]}" "${selinux[@]}" --write-kubeconfig "$KUBECONFIG" --write-kubeconfig-mode 644
 within() { # seconds command...

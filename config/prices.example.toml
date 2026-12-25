@@ -1,5 +1,6 @@
 # Example price sheet. Replace with your real rates (AWS CUR, GCP billing export,
-# savings plans, spot). The agent refuses to start without one.
+# savings plans, spot). The agent refuses to start without one. For a cluster on AWS,
+# deploy/price-sheet.py writes most of it.
 
 [node]
 label = "m7i.large, us-east-1, on-demand (example price)"
@@ -10,12 +11,24 @@ hourly_usd = 0.1008   # what you really pay: spot, savings plan, negotiated
 # memory_usd_per_gib_hour = 0.004
 # cluster = "prod-eu"  # copied to exported rows; the zone is learned from Kubernetes
 
+# Nodes that cost something else, told apart by their labels in Kubernetes. The first
+# that fits counts. Without hourly_usd above, a node that fits none is refused. The
+# price of memory can stand here too.
+# [[node.type]]
+# labels = { "node.kubernetes.io/instance-type" = "m7i.large", "karpenter.sh/capacity-type" = "spot" }
+# hourly_usd = 0.0374
+# [[node.type]]
+# labels = { "node.kubernetes.io/instance-type" = "r7g.xlarge" }
+# hourly_usd = 0.2142
+
 # Anything public that no CIDR below matches. A private address that no CIDR
 # matches is reported as "unknown-zone" and never priced.
 [internet]
 tx_usd_per_gb = 0.09
 rx_usd_per_gb = 0.0
 
+# On Kubernetes the zone of nodes and pods is learned, for each node from its own point
+# of view. Leave these two lists empty there: one list cannot be right in every zone.
 [[class]]
 name = "same-az"
 cidrs = ["10.0.1.0/24"]
@@ -36,9 +49,11 @@ cidrs = ["10.8.0.0/16"]
 tx_usd_per_gb = 0.02
 rx_usd_per_gb = 0.0
 
+# The cloud's own services on the node: instance metadata, DNS, time, and health probes
+# of Azure (168.63.129.16, which looks public).
 [[class]]
 name = "metadata"
-cidrs = ["169.254.0.0/16"]
+cidrs = ["169.254.0.0/16", "fd00:ec2::/32", "168.63.129.16/32"]
 tx_usd_per_gb = 0.0
 rx_usd_per_gb = 0.0
 
@@ -48,6 +63,13 @@ same_zone_class = "same-az"
 cross_zone_class = "cross-az"
 # Needed only when a class above covers your Service range.
 # service_cidrs = ["10.96.0.0/12"]
+
+# The subnets of each zone, under the names that your nodes have for the zones: for
+# databases, caches and whatever else is not in the cluster. Good to have from some
+# hundred nodes on, because then no pod has to be looked up.
+# [kubernetes.zone_cidrs]
+# us-east-1a = ["10.0.0.0/19", "10.0.96.0/19"]
+# us-east-1b = ["10.0.32.0/19", "10.0.128.0/19"]
 
 [agent]
 budget_percent = 1.0   # of the whole node; above it the agent sheds detail

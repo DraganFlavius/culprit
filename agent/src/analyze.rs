@@ -6,8 +6,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    collect::{connects_pods, is_system, starts_containers, Hits, Process, Workload, GIB},
-    config::{Config, UNKNOWN},
+    collect::{
+        connects_pods, is_system, starts_containers, Hits, Process, Workload, GIB, MANY_PEERS,
+    },
+    config::{Config, INTERNET, UNKNOWN},
     governor::{Level, Overhead},
 };
 
@@ -28,6 +30,8 @@ pub const SUSPICIOUS: u32 = 60;
 /// runc before 1.2 runs from a copy of itself in memory, so that no container can
 /// overwrite the original (CVE-2019-5736).
 const RUNC_COPY: &str = "/memfd:runc_cloned:";
+/// A habit, see `habits`.
+const LOAD_EBPF: &str = "load eBPF";
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -206,7 +210,7 @@ struct Prices {
 pub const NOTABLE_BYTES: u64 = 1 << 20;
 
 /// What each workload looked like when it was healthy.
-pub type Known = HashMap<String, WorkloadReport>;
+pub type Known<'a> = HashMap<&'a str, &'a WorkloadReport>;
 
 pub fn analyze(cfg: &Config, win: &Window, workloads: &[Workload], known: &Known) -> Report {
     // No more CPU can be used than there is. If it looks so, by some milliseconds
@@ -225,7 +229,7 @@ pub fn analyze(cfg: &Config, win: &Window, workloads: &[Workload], known: &Known
     };
     let mut out: Vec<WorkloadReport> = workloads
         .iter()
-        .map(|w| one(cfg, win, prices, w, known.get(&w.name)))
+        .map(|w| one(cfg, win, prices, w, known.get(w.name.as_str()).copied()))
         .filter(|w| {
             w.usd_month >= 0.005
                 || w.risks.iter().any(|r| r.score >= SUSPICIOUS)
@@ -438,7 +442,10 @@ fn one(
     let known_peers = w
         .processes
         .values()
-        .flat_map(|p| p.connects.keys().map(|(a, port, _)| format!("{a}:{port}")))
+        .flat_map(|p| p.connects.keys())
+        .filter(|(_, _, class)| *class == INTERNET)
+        .map(|(a, port, _)| format!("{a}:{port}"))
+        .take(MANY_PEERS)
         .collect();
     let known_habits = w.processes.values().flat_map(|p| habits(cfg, p)).collect();
     functions.truncate(KEPT_FUNCTIONS);
@@ -533,11 +540,16 @@ fn top<T: Ord, N: Ord>(m: &HashMap<(u16, T), N>, class: u16) -> Option<&T> {
         .map(|((_, t), _)| t)
 }
 
+/// The programs that turn an image into a running container.
+fn is_runtime(exe: &str) -> bool {
+    matches!(exe.rsplit('/').next(), Some("runc" | "crun" | "youki"))
+}
+
 /// Things a program does habitually. Seen in the baseline, they are its job.
 fn habits(cfg: &Config, p: &Process) -> BTreeSet<String> {
     let mut h: BTreeSet<String> = p.sensitive.iter().map(|f| format!("open {f}")).collect();
     if p.bpf_loads > 0 {
-        h.insert("load eBPF".into());
+        h.insert(LOAD_EBPF.into());
     }
     if p.connects
         .keys()
@@ -590,12 +602,18 @@ fn score(
     }
     // A known program keeps its habits; a stranger does not inherit them. What
     // connects the pods has some by nature, on a node that has just started too.
-    let by_nature = in_place && connects_pods(workload);
-    let usual = |h: &str| by_nature || !unknown && base.is_some_and(|b| b.known_habits.contains(h));
+    // A container runtime tries out what the kernel can do, by loading programs, and
+    // on a quiet node it was not seen doing so while we learned.
+    let by_nature = |h: &str| {
+        let runtime = starts_containers(workload) && is_runtime(&p.exe) && h == LOAD_EBPF;
+        in_place && (connects_pods(workload) || runtime)
+    };
+    let usual =
+        |h: &str| by_nature(h) || !unknown && base.is_some_and(|b| b.known_habits.contains(h));
     for h in habits(cfg, p).iter().filter(|h| !usual(h)) {
         match h.as_str() {
             // Almost no application does this; rootkits do.
-            "load eBPF" => add(50, format!("loaded {} eBPF program(s)", p.bpf_loads)),
+            LOAD_EBPF => add(50, format!("loaded {} eBPF program(s)", p.bpf_loads)),
             "query metadata" => add(
                 25,
                 "queried the cloud metadata service (IAM credentials)".into(),
@@ -606,7 +624,7 @@ fn score(
     let peers = |pick: &dyn Fn(&str, u16) -> bool| -> Vec<String> {
         p.connects
             .keys()
-            .filter(|(a, port, class)| *class == 0 && pick(a, *port))
+            .filter(|(a, port, class)| *class == INTERNET && pick(a, *port))
             .map(|(a, port, _)| format!("{a}:{port}"))
             .collect()
     };
@@ -629,7 +647,9 @@ fn score(
     }
     let new = peers(&|a, port| {
         !cfg.risk.mining_ports.contains(&port)
-            && base.is_some_and(|b| !b.known_peers.contains(&format!("{a}:{port}")))
+            && base.is_some_and(|b| {
+                b.known_peers.len() < MANY_PEERS && !b.known_peers.contains(&format!("{a}:{port}"))
+            })
     });
     if let Some(n) = new.first() {
         add(10, format!("new internet destination {n}{}", more(&new)));
@@ -975,6 +995,23 @@ mod tests {
     }
 
     #[test]
+    fn the_agent_is_billed_once_even_if_no_sample_hit_it() {
+        let win = Window {
+            agent_cpu_seconds: 2.0,
+            ..win()
+        };
+        let mut pod = workload(2.0, &[]);
+        pod.name = "culprit/culprit/agent".into();
+        pod.processes = BTreeMap::from([(win.agent_tgid, Process::default())]);
+        let all = [workload(60.0, &[("a", 100)]), pod];
+        let r = analyze(&cfg(), &win, &all, &Known::default());
+        let cpu: f64 = r.workloads.iter().map(|w| w.cpu_usd_month).sum();
+        let whole = cpu + r.agent_usd_month + r.idle_usd_month;
+        assert!((whole - r.node_usd_month).abs() < 1e-9);
+        assert_eq!(r.workloads.len(), 1, "nothing is left for its pod");
+    }
+
+    #[test]
     fn function_costs_sum_to_the_exact_container_cost() {
         let r = run(workload(60.0, &[("a", 75), ("b", 25)]), None);
         let w = &r.workloads[0];
@@ -1051,11 +1088,58 @@ mod tests {
             (p.fresh, p.bpf_loads) = (true, bpf_loads);
             run(w, Some(&base)).workloads[0].verdict
         };
-        for service in ["containerd", "docker", "crio", "k3s-agent"] {
+        for service in [
+            "containerd",
+            "docker",
+            "crio",
+            "k3s-agent",
+            "snap.microk8s.daemon-containerd",
+        ] {
             let name = format!("system.slice/{service}.service");
             assert_eq!(judged(&name, 0), Verdict::Normal, "{service}");
         }
         assert_eq!(judged("shop/checkout/(pod)", 0), Verdict::Normal);
+
+        // The first container after a quiet hour. Elsewhere, or as another program, the
+        // same is an attack.
+        let first = |name: &str, exe: &str| {
+            let named = |mut w: Workload| {
+                w.name = name.into();
+                w
+            };
+            let base = run(named(workload(1.0, &[("main", 5)])), None);
+            let mut w = named(workload(1.0, &[("main", 5)]));
+            let p = Process {
+                exe: exe.into(),
+                fresh: true,
+                bpf_loads: 2,
+                ..Default::default()
+            };
+            w.processes.insert(9, p);
+            run(w, Some(&base)).workloads[0].verdict
+        };
+        let attack = Verdict::SuspiciousProcess;
+        assert_eq!(
+            first("runtime.slice/containerd.service", "/usr/bin/runc"),
+            Verdict::Normal
+        );
+        assert_eq!(first("podruntime/runtime", "/bin/runc"), Verdict::Normal);
+        assert_eq!(
+            first(
+                "system.slice/k3s.service",
+                "/var/lib/rancher/k3s/data/18fd/bin/runc"
+            ),
+            Verdict::Normal
+        );
+        assert_eq!(
+            first("system.slice/containerd.service", "/usr/bin/other"),
+            attack
+        );
+        assert_eq!(
+            first("system.slice/containerd.service", "/tmp/runc"),
+            attack
+        );
+        assert_eq!(first("shop/checkout/api", "/usr/bin/runc"), attack);
         let attack = Verdict::SuspiciousProcess;
         assert_eq!(judged("system.slice/containerd.service", 1), attack);
         assert_eq!(judged("shop/checkout/api", 0), attack);

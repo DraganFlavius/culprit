@@ -19,7 +19,7 @@ On Windows, double-click `e2e/all.cmd` with Docker Desktop running. With KVM the
 - **Numbers need a source.** State which are exact, which are sampled, and what was measured where.
 - A bug fix comes with the test that would have caught it.
 - A change that an operator will notice gets a line in `CHANGELOG.md`. It becomes the text of the release.
-- Kernel code must load on Linux 5.15 and on RHEL 9, and must not lose data silently. Never read a classic tracepoint by fixed offsets, except the arguments of system calls: Red Hat's kernels have another layout.
+- Kernel code must load on Linux 5.15 and on RHEL 9, and must not lose data silently. No classic tracepoints: Red Hat's kernels have another layout. And nothing from the caller's memory that a judgement rests on: it may not be there yet, or be changed at the right moment. Take the kernel's own copy.
 
 ## Licence and sign-off
 

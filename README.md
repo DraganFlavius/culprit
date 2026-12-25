@@ -28,16 +28,21 @@ sudo target/release/culprit report --prices prices.toml --seconds 60 --baseline 
 
 `report` looks once and writes `report.json` and `report.html`. `daemon` repeats every window, learns each workload's normal, prints changes as JSON lines and can export to your own ClickHouse or OpenTelemetry collector, and through it to Prometheus, Kafka, S3 and others ([docs/export.md](docs/export.md)).
 
-On Kubernetes, for x86 and ARM nodes:
+On Kubernetes, for x86 and ARM nodes. On AWS, [`deploy/price-sheet.py`](deploy/price-sheet.py) writes the price sheet of your cluster: kinds of nodes, spot prices, the subnets of each zone.
 
 ```sh
-helm install culprit oci://ghcr.io/draganflavius/charts/culprit --version 0.2.0 \
+deploy/price-sheet.py > prices.toml            # or start from config/prices.example.toml
+helm install culprit oci://ghcr.io/draganflavius/charts/culprit --version 0.3.0 \
   -n culprit --create-namespace --set-file config=prices.toml
 ```
 
 The chart names the image by its digest, and both are signed: [SECURITY.md](SECURITY.md) shows how to verify them. To build your own, use the `Dockerfile` and set `image.repository`.
 
-It needs neither privileged mode nor `CAP_SYS_ADMIN`, and refuses to start without your prices. [SECURITY.md](SECURITY.md) lists what it can access and what it records, [docs/operations.md](docs/operations.md) how to roll it out, watch and remove it.
+For Grafana and Prometheus there are [a dashboard and alerts](docs/export.md#grafana). Here with the numbers of a made-up shop:
+
+[![The bill by workload, function and destination, and what changed since last week](docs/dashboard.png)](docs/export.md#grafana)
+
+The agent needs neither privileged mode nor `CAP_SYS_ADMIN`, and refuses to start without your prices. [SECURITY.md](SECURITY.md) lists what it can access and what it records, [docs/operations.md](docs/operations.md) how to roll it out, watch and remove it.
 
 ## How far to trust the numbers
 
@@ -67,15 +72,17 @@ How it works, what each setting costs, and what to do when a name is missing: [d
 
 ## Known limits
 
-- Tested end to end on x86_64 with the stock kernels of Ubuntu 22.04 and 24.04 (5.15 and 6.8) and of RHEL 9 (5.14 with newer eBPF, as built by AlmaLinux), and on x86 and ARM with Linux 7.0. On Kubernetes with upstream components on x86, and with k3s under systemd: version 1.36 on x86 and ARM, 1.25 on x86, and a RHEL 9 node (AlmaLinux) with SELinux enforcing; not yet on a managed service such as EKS, GKE or AKS. Needs BTF, cgroup v2 and Linux 5.15 or later or RHEL 9; on ARM, 6.0 or later.
+- **Not run yet on a managed service** such as EKS, GKE or AKS. What is known to be different there is tested on clusters made for it: Amazon Linux 2023 nodes, pods with addresses that their node does not mention, nodes with different prices, quotas for critical pods. The test on EKS itself is [ready](e2e/cloud/README.md). GKE Autopilot admits no agents that look at the whole node.
+- Needs BTF, cgroup v2 and Linux 5.15 or later or RHEL 9; on ARM, 6.0 or later. Tested end to end on the kernels of Ubuntu 22.04 and 24.04 (5.15, 6.8), RHEL 9 (as built by AlmaLinux, with SELinux enforcing) and Amazon Linux 2023 (6.1, 6.12) on x86, and with Linux 7.0 on x86 and ARM; on Kubernetes 1.25 and 1.37, and with 5,000 nodes.
 - Ruby and PHP code is not split into functions yet, and Node, Python and .NET need the setting above. The cost per workload is exact in every language.
 - Memory is priced per workload, not per function, and only when your price sheet says what a GiB costs. Without that, CPU stands for the whole price of a node.
 - NAT gateways, load balancers and the import of cloud invoices are not modelled.
 - Bytes exclude TCP/IP headers and retransmits. Received UDP is not counted. A socket's last bytes, up to 64 KiB, are reported when it next moves data or closes: late, not lost.
 - Service resolution follows kernel NAT (kube-proxy iptables and nftables). Cilium in place of kube-proxy is tested as well. IPVS is picked up from the connection table with a delay.
-- A node that joins later is recognised by the first traffic to one of its pods, within a minute; what was sent until then is listed as `unknown-zone`.
+- A pod whose zone does not follow from its node's address range (EKS, Calico, Cilium), and a node that joins later, are looked up when the first traffic to them shows; what was sent until then, usually for a minute, is listed as `unknown-zone`. Eight addresses are looked up per minute, the largest first. `[kubernetes.zone_cidrs]` makes that unnecessary.
+- In clusters whose pods have public IPv6 addresses, pods look like the internet until the subnets are listed under `[kubernetes.zone_cidrs]`.
 - More traffic with the same mix of functions is taken for more work, not a regression. A workload without traffic gives no such hint: if its work has a daily rhythm, learn over a full day.
-- Sensitive files are matched by absolute path, so a relative path or symlink evades that one signal. The type of a loaded eBPF program is read from the caller's memory, so a process that swaps it at the right moment evades that one.
+- Sensitive files are known by where they are, so relative paths and links hide nothing. A program that may change its root directory or mount can still give a file another place, and evades that one signal.
 - An idle core still costs money: a cheaper function lowers the bill only when requests or node count go down.
 
 ## Open core

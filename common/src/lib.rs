@@ -92,7 +92,7 @@ abi! {
         cgroup: u64, tx: u64, rx: u64, peer: u8[16], tgid: u32, class_plus1: u32,
         calls: u32, epoch: u16, peer_port: u16,
     }
-    struct Signal { cgroup: u64, tgid: u32, kind: u32, path: u8[128] }
+    struct Signal { cgroup: u64, tgid: u32, kind: u32, path: u8[192] }
 }
 
 const PARTS: [&str; 3] = [

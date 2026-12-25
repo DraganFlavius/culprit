@@ -18,7 +18,7 @@ use culprit_abi as abi;
 
 use crate::{
     cgroup_path::parse_cgroup_path,
-    config::{Config, LOOPBACK},
+    config::{Config, INTERNET, LOOPBACK},
     k8s::Cluster,
     net::address,
     probes::{cgroup_root, Probes, SignalKind},
@@ -72,6 +72,10 @@ pub struct Workload {
     pub unsettled: bool,
 }
 
+/// Internet destinations remembered of one process, and of one workload. Whoever has
+/// more talks to everybody, a proxy for example, and a new one says nothing.
+pub const MANY_PEERS: usize = 256;
+
 /// What a process has done since it started. Outlives the window: a stolen token
 /// stays stolen in the next report.
 #[derive(Default, Clone)]
@@ -86,12 +90,32 @@ struct Evidence {
     connects: BTreeMap<(String, u16, u16), u64>,
 }
 
+impl Evidence {
+    /// Keeps what a judgement can rest on: the cloud's metadata service and the
+    /// internet. Peers in the cluster change with every rollout, and a process that
+    /// runs for months has seen them all.
+    fn connected(&mut self, cfg: &Config, ip: IpAddr, port: u16, class: u16, times: u64) {
+        let address = ip.to_string();
+        let telling = cfg.risk.metadata_addrs.contains(&address)
+            || class == INTERNET && cfg.risk.mining_ports.contains(&port);
+        let peer = (address, port, class);
+        if let Some(n) = self.connects.get_mut(&peer) {
+            *n += times;
+        } else if telling && self.connects.len() < 2 * MANY_PEERS
+            || class == INTERNET && self.connects.len() < MANY_PEERS
+        {
+            self.connects.insert(peer, times);
+        }
+    }
+}
+
 pub struct Collector {
     /// Those that are there now.
     cgroups: HashMap<u64, PathBuf>,
     /// And those that ended in this window, for their names.
     seen: HashMap<u64, PathBuf>,
-    cpu_last: HashMap<u64, u64>,
+    /// What each cgroup had used, and how many readings ago it was last there.
+    cpu_last: HashMap<u64, (u64, u8)>,
     cpu_at: Instant,
     memory_at: Instant,
     memory_seconds: f64,
@@ -99,18 +123,29 @@ pub struct Collector {
     evidence: HashMap<u32, Evidence>,
     symbols: Symbols,
     cluster: Option<Cluster>,
+    /// The cgroup of this process.
+    home: Option<u64>,
 }
 
 /// A pod's own cgroup, outside its containers: the container runtime's helpers.
 const POD_RUNTIME: &str = "(pod)";
+/// Readings for which a cgroup that is not there is still remembered.
+const OVERLOOKED: u8 = 10;
 /// Kernel threads, and whatever else is in no service and no container.
 const HOST: &str = "(host)";
+/// What pods used between our last reading and their end. Only the cgroup above them
+/// still knows it.
+const ENDED: &str = "(ended pods)";
 
 /// Whether a workload is part of the machine, not somebody's application: it gets
 /// busy with every container that starts, or with what a person who is logged in
-/// types, and nobody can roll it back.
+/// types, and nobody can roll it back. A slice has no process of its own: what it used
+/// itself is from services that have ended.
 pub fn is_system(workload: &str) -> bool {
-    workload == HOST || starts_containers(workload) || is_login(workload)
+    matches!(workload, HOST | ENDED)
+        || workload.ends_with(".slice")
+        || starts_containers(workload)
+        || is_login(workload)
 }
 
 /// `user.slice/user-1000.slice/session-8.scope`. Services of a user are not meant:
@@ -120,8 +155,18 @@ fn is_login(workload: &str) -> bool {
     workload.starts_with("user.slice/") && last.starts_with("session-") && last.ends_with(".scope")
 }
 
+/// The name of a cgroup that belongs to no pod, by its path.
+fn outside_pods(path: &str) -> String {
+    let of_pods = |part: &str| part == "kubepods" || part.ends_with("kubepods.slice");
+    match path {
+        "" => HOST.into(),
+        _ if path.split('/').any(of_pods) => ENDED.into(),
+        _ => path.into(),
+    }
+}
+
 pub fn starts_containers(workload: &str) -> bool {
-    const SERVICES: [&str; 10] = [
+    const SERVICES: [&str; 13] = [
         "containerd",
         "docker",
         "crio",
@@ -132,7 +177,14 @@ pub fn starts_containers(workload: &str) -> bool {
         "rke2-server",
         "rke2-agent",
         "k0sworker",
+        "k0scontroller",
+        "snap.microk8s.daemon-containerd",
+        "snap.microk8s.daemon-kubelite",
     ];
+    // Talos has no systemd.
+    if matches!(workload, "podruntime/runtime" | "podruntime/kubelet") {
+        return true;
+    }
     let last = workload.rsplit('/').next().unwrap_or(workload);
     let service = |s: &str| SERVICES.contains(&s) && !workload.starts_with("kubepods");
     last == POD_RUNTIME || last.strip_suffix(".service").is_some_and(service)
@@ -169,12 +221,14 @@ impl Collector {
             evidence: HashMap::new(),
             symbols: Symbols::new(java_names),
             cluster,
+            home: None,
         };
         c.scan_cgroups();
+        c.home = home(&c.cgroups, std::process::id());
         // Usage before our start is not ours to report. A cgroup that appears
         // later has no entry here, so all of its usage counts.
         for (id, path) in &c.cgroups {
-            c.cpu_last.insert(*id, usage_usec(path).unwrap_or(0));
+            c.cpu_last.insert(*id, (usage_usec(path).unwrap_or(0), 0));
         }
         c
     }
@@ -311,6 +365,9 @@ impl Collector {
             });
             owner.function
         };
+        if ours {
+            self.home = Some(s.cgroup);
+        }
         let w = self.window.entry(s.cgroup).or_default();
         if s.kind == abi::SAMPLE_CPU {
             w.samples += s.weight;
@@ -344,12 +401,8 @@ impl Collector {
         let loopback = cfg.class_id(LOOPBACK);
         for (key, n) in &d.conns {
             if Some(key.class_id) != loopback {
-                let peer = (address(&key.peer).to_string(), key.peer_port, key.class_id);
-                *self
-                    .evidence(key.tgid, key.cgroup)
-                    .connects
-                    .entry(peer)
-                    .or_default() += n;
+                let e = self.evidence(key.tgid, key.cgroup);
+                e.connected(cfg, address(&key.peer), key.peer_port, key.class_id, *n);
             }
         }
         self.scan_cgroups();
@@ -362,19 +415,23 @@ impl Collector {
 
     fn account_cpu(&mut self) {
         let mut spent: HashMap<&Path, u64> = HashMap::new();
-        let mut now = HashMap::new();
         self.cpu_at = Instant::now();
+        // One that is missing may only have been overlooked. Forgotten at once, it
+        // would come back with all that it ever used as the bill of one window.
+        self.cpu_last.retain(|_, (_, missing)| {
+            *missing += 1;
+            *missing <= OVERLOOKED
+        });
         for (id, path) in &self.cgroups {
-            let before = self.cpu_last.get(id).copied().unwrap_or(0);
+            let before = self.cpu_last.get(id).map_or(0, |(usec, _)| *usec);
             // Unreadable this time: what it uses is counted at the next one.
             let total = usage_usec(path).unwrap_or(before);
             spent.insert(path, total.saturating_sub(before));
-            now.insert(*id, total);
+            self.cpu_last.insert(*id, (total, 0));
         }
         for (id, usec) in own(&self.cgroups, &spent) {
             self.window.entry(id).or_default().cpu_seconds += usec as f64 / 1e6;
         }
-        self.cpu_last = now;
     }
 
     /// Looks at every visit and weighs by the time since the last one, so what came
@@ -408,6 +465,11 @@ impl Collector {
             p.bpf_loads = e.bpf_loads;
             p.connects.clone_from(&e.connects);
         }
+        // Our own share is taken out of the workload that we are found in. We use so
+        // little that in some windows no sample hits us.
+        if let Some(w) = self.home.and_then(|id| self.window.get_mut(&id)) {
+            w.processes.entry(std::process::id()).or_default();
+        }
         if let Some(c) = &mut self.cluster {
             c.refresh(false);
         }
@@ -436,15 +498,7 @@ impl Collector {
         };
         let Some(p) = parse_cgroup_path(&path.to_string_lossy()) else {
             let rel = path.strip_prefix(cgroup_root()).unwrap_or(path);
-            let host = rel.as_os_str().is_empty();
-            return (
-                if host {
-                    HOST.into()
-                } else {
-                    rel.to_string_lossy().into_owned()
-                },
-                None,
-            );
+            return (outside_pods(&rel.to_string_lossy()), None);
         };
         let id = p.container_id.unwrap_or_default();
         match self.cluster.as_mut().and_then(|c| c.find(&p.pod_uid, &id)) {
@@ -481,8 +535,7 @@ impl Collector {
                     .keys()
                     .any(|(a, q, _)| *a == addr.to_string() && *q == port);
                 if !known && !addr.is_loopback() {
-                    e.connects
-                        .insert((addr.to_string(), port, cfg.class_of(addr)), 1);
+                    e.connected(cfg, addr, port, cfg.class_of(addr), 1);
                 }
             }
         }
@@ -578,6 +631,15 @@ fn working_set(cgroup: &Path) -> Option<u64> {
     Some(used.saturating_sub(cache))
 }
 
+/// The cgroup that lists this process. In a container `/proc/self/cgroup` does not say.
+fn home(cgroups: &HashMap<u64, PathBuf>, pid: u32) -> Option<u64> {
+    let pid = pid.to_string();
+    let lists = |p: &PathBuf| fs::read_to_string(p.join("cgroup.procs")).unwrap_or_default();
+    let mut all = cgroups.iter();
+    all.find(|(_, p)| lists(p).lines().any(|l| l == pid))
+        .map(|(id, _)| *id)
+}
+
 /// Accounting in cgroups is hierarchical: takes out the children, so that nothing
 /// counts twice.
 fn own(cgroups: &HashMap<u64, PathBuf>, total: &HashMap<&Path, u64>) -> Vec<(u64, u64)> {
@@ -621,6 +683,31 @@ mod tests {
     }
 
     #[test]
+    fn a_proxy_that_runs_for_months_does_not_fill_the_memory() {
+        let mut cfg = cfg();
+        cfg.learn_cidrs(vec![]);
+        let ip = |n: u32| IpAddr::from(Ipv4Addr::from(0x0808_0000 + n));
+        let mut e = Evidence::default();
+        let pod: IpAddr = "10.0.0.7".parse().unwrap();
+        e.connected(&cfg, pod, 8080, cfg.unknown_zone(), 1);
+        assert!(e.connects.is_empty(), "peers in the cluster come and go");
+        for n in 0..100_000 {
+            e.connected(&cfg, ip(n), 443, INTERNET, 1);
+        }
+        assert_eq!(e.connects.len(), MANY_PEERS);
+        // What tells is still seen after that.
+        e.connected(&cfg, ip(200_000), 3333, INTERNET, 1);
+        let metadata = "169.254.169.254".parse().unwrap();
+        e.connected(&cfg, metadata, 80, cfg.unknown_zone(), 1);
+        e.connected(&cfg, metadata, 80, cfg.unknown_zone(), 1);
+        assert_eq!(e.connects.len(), MANY_PEERS + 2);
+        assert_eq!(
+            e.connects[&("169.254.169.254".into(), 80, cfg.unknown_zone())],
+            2
+        );
+    }
+
+    #[test]
     fn a_restarted_service_counts_once_and_a_failed_read_counts_later() {
         let dir = std::env::temp_dir().join(format!("culprit-restart-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -629,17 +716,69 @@ mod tests {
         // The same path, but the second cgroup is another one than the first.
         c.seen = HashMap::from([(1, dir.clone()), (2, dir.clone())]);
         c.cgroups = HashMap::from([(2, dir.clone())]);
-        c.cpu_last = HashMap::from([(1, 9_000_000)]);
+        c.cpu_last = HashMap::from([(1, (9_000_000, 0))]);
         used(3_000_000).unwrap();
         c.account_cpu();
         fs::remove_file(dir.join("cpu.stat")).unwrap();
         c.account_cpu();
         used(4_000_000).unwrap();
         c.account_cpu();
+        // Overlooked once: what it used before is not billed again.
+        let all = std::mem::take(&mut c.cgroups);
+        c.account_cpu();
+        c.cgroups = all;
+        used(5_000_000).unwrap();
+        c.account_cpu();
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(c.window.len(), 1);
-        assert_eq!(c.window[&2].cpu_seconds, 4.0);
+        assert_eq!(c.window[&2].cpu_seconds, 5.0);
+        // One that is gone is not remembered for ever.
+        c.cgroups.clear();
+        (0..=OVERLOOKED).for_each(|_| c.account_cpu());
+        assert!(c.cpu_last.is_empty());
         assert_eq!(c.name(1), c.name(2));
+    }
+
+    #[test]
+    fn what_ended_pods_used_has_a_name_and_is_no_regression() {
+        for path in [
+            "kubepods.slice",
+            "kubepods.slice/kubepods-besteffort.slice",
+            "kubepods/burstable",
+            "kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-burstable.slice",
+        ] {
+            assert_eq!(outside_pods(path), ENDED, "{path}");
+        }
+        assert_eq!(outside_pods(""), HOST);
+        assert_eq!(
+            outside_pods("system.slice/cron.service"),
+            "system.slice/cron.service"
+        );
+        assert!(is_system(ENDED) && is_system("system.slice"));
+        assert!(!is_system("system.slice/shop.service"));
+    }
+
+    #[test]
+    fn the_agent_knows_its_own_cgroup_without_a_sample() {
+        let me = std::process::id();
+        let dir = std::env::temp_dir().join(format!("culprit-home-{me}"));
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        for (d, pids) in [(&a, format!("1{me}\n")), (&b, format!("1\n{me}\n"))] {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("cgroup.procs"), pids).unwrap();
+        }
+        let found = home(&HashMap::from([(1, a), (2, b), (3, dir.join("gone"))]), me);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, Some(2));
+
+        let mut c = Collector::new(None, false);
+        c.home = found;
+        c.window = HashMap::from([(2, Workload::default()), (4, Workload::default())]);
+        let ws = c.take_window(&cfg());
+        let ours: Vec<bool> = ws.iter().map(|w| w.processes.contains_key(&me)).collect();
+        assert_eq!(ours, [true, false]);
+        // Nothing appears that was not there.
+        assert!(c.take_window(&cfg()).is_empty());
     }
 
     #[test]
