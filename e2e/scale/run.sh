@@ -35,7 +35,7 @@ sleep 2
 python3 e2e/scale/crowd.py
 say "$NODES nodes and $PODS pods in the API"
 
-kubectl run talker --image=shop:1 --image-pull-policy=Never --restart=Never --command -- loads reports 9999 10.200.0.7 >/dev/null
+kubectl run talker --image=shop:1 --image-pull-policy=Never --restart=Never --overrides='{"spec":{"nodeName":"node-a"}}' --command -- loads reports 9999 10.200.0.7 >/dev/null
 within 120 kubectl wait --for=condition=Ready pod/talker --timeout=5s
 python3 - > "$out/prices.toml" <<'P'
 sheet = open("config/prices.example.toml").read().replace("window_seconds = 60", "window_seconds = 20")

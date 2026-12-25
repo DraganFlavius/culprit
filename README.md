@@ -75,7 +75,7 @@ How it works, what each setting costs, and what to do when a name is missing: [d
 - Service resolution follows kernel NAT (kube-proxy iptables and nftables). Cilium in place of kube-proxy is tested as well. IPVS is picked up from the connection table with a delay.
 - A node that joins later is recognised by the first traffic to one of its pods, within a minute; what was sent until then is listed as `unknown-zone`.
 - More traffic with the same mix of functions is taken for more work, not a regression. A workload without traffic gives no such hint: if its work has a daily rhythm, learn over a full day.
-- Sensitive files are matched by absolute path, so a relative path or symlink evades that one signal. The type of a loaded eBPF program is read from the caller's memory, so a process that swaps it at the right moment evades that one.
+- Sensitive files are matched by absolute path, so a relative path or symlink evades that one signal.
 - An idle core still costs money: a cheaper function lowers the bill only when requests or node count go down.
 
 ## Open core

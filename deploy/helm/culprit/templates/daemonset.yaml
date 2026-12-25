@@ -97,9 +97,7 @@ spec:
             - { name: config, mountPath: /etc/culprit, readOnly: true }
             - { name: state, mountPath: /var/lib/culprit }
             - { name: cgroup, mountPath: /sys/fs/cgroup, readOnly: true }
-            - { name: tracing, mountPath: /sys/kernel/tracing, readOnly: true }
       volumes:
         - { name: config, configMap: { name: {{ .Release.Name }} } }
         - { name: state, hostPath: { path: {{ .Values.stateDir }}, type: DirectoryOrCreate } }
         - { name: cgroup, hostPath: { path: /sys/fs/cgroup } }
-        - { name: tracing, hostPath: { path: /sys/kernel/tracing } }

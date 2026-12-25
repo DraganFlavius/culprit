@@ -30,6 +30,8 @@ pub const SUSPICIOUS: u32 = 60;
 /// runc before 1.2 runs from a copy of itself in memory, so that no container can
 /// overwrite the original (CVE-2019-5736).
 const RUNC_COPY: &str = "/memfd:runc_cloned:";
+/// A habit, see `habits`.
+const LOAD_EBPF: &str = "load eBPF";
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -538,11 +540,16 @@ fn top<T: Ord, N: Ord>(m: &HashMap<(u16, T), N>, class: u16) -> Option<&T> {
         .map(|((_, t), _)| t)
 }
 
+/// The programs that turn an image into a running container.
+fn is_runtime(exe: &str) -> bool {
+    matches!(exe.rsplit('/').next(), Some("runc" | "crun" | "youki"))
+}
+
 /// Things a program does habitually. Seen in the baseline, they are its job.
 fn habits(cfg: &Config, p: &Process) -> BTreeSet<String> {
     let mut h: BTreeSet<String> = p.sensitive.iter().map(|f| format!("open {f}")).collect();
     if p.bpf_loads > 0 {
-        h.insert("load eBPF".into());
+        h.insert(LOAD_EBPF.into());
     }
     if p.connects
         .keys()
@@ -595,12 +602,18 @@ fn score(
     }
     // A known program keeps its habits; a stranger does not inherit them. What
     // connects the pods has some by nature, on a node that has just started too.
-    let by_nature = in_place && connects_pods(workload);
-    let usual = |h: &str| by_nature || !unknown && base.is_some_and(|b| b.known_habits.contains(h));
+    // A container runtime tries out what the kernel can do, by loading programs, and
+    // on a quiet node it was not seen doing so while we learned.
+    let by_nature = |h: &str| {
+        let runtime = starts_containers(workload) && is_runtime(&p.exe) && h == LOAD_EBPF;
+        in_place && (connects_pods(workload) || runtime)
+    };
+    let usual =
+        |h: &str| by_nature(h) || !unknown && base.is_some_and(|b| b.known_habits.contains(h));
     for h in habits(cfg, p).iter().filter(|h| !usual(h)) {
         match h.as_str() {
             // Almost no application does this; rootkits do.
-            "load eBPF" => add(50, format!("loaded {} eBPF program(s)", p.bpf_loads)),
+            LOAD_EBPF => add(50, format!("loaded {} eBPF program(s)", p.bpf_loads)),
             "query metadata" => add(
                 25,
                 "queried the cloud metadata service (IAM credentials)".into(),
@@ -1063,6 +1076,46 @@ mod tests {
             assert_eq!(judged(&name, 0), Verdict::Normal, "{service}");
         }
         assert_eq!(judged("shop/checkout/(pod)", 0), Verdict::Normal);
+
+        // The first container after a quiet hour. Elsewhere, or as another program, the
+        // same is an attack.
+        let first = |name: &str, exe: &str| {
+            let named = |mut w: Workload| {
+                w.name = name.into();
+                w
+            };
+            let base = run(named(workload(1.0, &[("main", 5)])), None);
+            let mut w = named(workload(1.0, &[("main", 5)]));
+            let p = Process {
+                exe: exe.into(),
+                fresh: true,
+                bpf_loads: 2,
+                ..Default::default()
+            };
+            w.processes.insert(9, p);
+            run(w, Some(&base)).workloads[0].verdict
+        };
+        let attack = Verdict::SuspiciousProcess;
+        assert_eq!(
+            first("system.slice/containerd.service", "/usr/bin/runc"),
+            Verdict::Normal
+        );
+        assert_eq!(
+            first(
+                "system.slice/k3s.service",
+                "/var/lib/rancher/k3s/data/18fd/bin/runc"
+            ),
+            Verdict::Normal
+        );
+        assert_eq!(
+            first("system.slice/containerd.service", "/usr/bin/other"),
+            attack
+        );
+        assert_eq!(
+            first("system.slice/containerd.service", "/tmp/runc"),
+            attack
+        );
+        assert_eq!(first("shop/checkout/api", "/usr/bin/runc"), attack);
         let attack = Verdict::SuspiciousProcess;
         assert_eq!(judged("system.slice/containerd.service", 1), attack);
         assert_eq!(judged("shop/checkout/api", 0), attack);

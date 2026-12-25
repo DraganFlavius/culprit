@@ -869,28 +869,21 @@ int BPF_PROG(cr_open, int dfd, struct filename___cr *name)
 	return clock_out(t);
 }
 
-struct bpf_enter_ctx {
-	__u64 common;
-	__u64 nr;
-	__u64 cmd;
-	const __u32 *attr; // begins with the type of the program
-};
-
-SEC("tracepoint/syscalls/sys_enter_bpf")
-int cr_bpf(struct bpf_enter_ctx *ctx)
+// Every program that is loaded passes the verifier, which has the kernel's own copy of
+// the request. In the caller's memory another thread could change the type.
+SEC("fentry/bpf_check")
+int BPF_PROG(cr_bpf, void *prog, const __u32 *attr) // attr begins with the type
 {
 	__u32 tgid = bpf_get_current_pid_tgid() >> 32;
 	__u32 type = 0;
 	struct Signal *s;
 
-	if (ctx->cmd != BPF_PROG_LOAD)
-		return 0;
 	// systemd limits services with such programs. Whoever controls it needs none.
 	if (tgid == AGENT_TGID || tgid == 1)
 		return 0;
 	// Container runtimes load one for every container. All that this type can do
-	// is to allow or refuse a device. If it cannot be read, the load is reported.
-	bpf_probe_read_user(&type, sizeof(type), ctx->attr);
+	// is to allow or refuse a device.
+	bpf_probe_read_kernel(&type, sizeof(type), attr);
 	if (type == BPF_PROG_TYPE_CGROUP_DEVICE)
 		return 0;
 	s = reserve(SIG_BPF_LOAD);
