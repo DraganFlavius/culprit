@@ -2,7 +2,11 @@
 //! Prices, network classes, risk policy. No price is hard-coded: the engine
 //! refuses to run without a price sheet, so a report can never show made-up money.
 
-use std::{net::IpAddr, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    net::IpAddr,
+    path::Path,
+};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -46,17 +50,32 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct Node {
     /// What this node really costs per hour (spot, savings plan or on-demand).
+    /// Zero: only `types` say.
+    #[serde(default)]
     pub hourly_usd: f64,
     /// The part of `hourly_usd` that pays for one GiB of memory. Zero: CPU stands
     /// for the whole price.
     #[serde(default)]
     pub memory_usd_per_gib_hour: f64,
+    #[serde(default)]
     pub label: String,
+    #[serde(default, rename = "type")]
+    types: Vec<NodeType>,
     /// Copied to every exported row. The zone is learned from Kubernetes.
     #[serde(default)]
     pub cluster: String,
     #[serde(default)]
     pub zone: String,
+}
+
+/// The price of the nodes that have all of these labels.
+#[derive(Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+struct NodeType {
+    labels: BTreeMap<String, String>,
+    hourly_usd: f64,
+    #[serde(default)]
+    memory_usd_per_gib_hour: f64,
 }
 
 #[derive(Deserialize, Debug, Clone, Copy)]
@@ -84,6 +103,9 @@ pub struct Kubernetes {
     /// Classes that nodes in our own zone, and in other zones, belong to.
     pub same_zone_class: Option<String>,
     pub cross_zone_class: Option<String>,
+    /// Zone -> its subnets. For databases and other peers outside the cluster, and
+    /// for large clusters, whose pods then need not be looked up.
+    pub zone_cidrs: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -224,6 +246,15 @@ impl Config {
             c.node.hourly_usd,
             c.node.memory_usd_per_gib_hour,
         ];
+        for t in &c.node.types {
+            anyhow::ensure!(!t.labels.is_empty(), "a [[node.type]] needs labels");
+            anyhow::ensure!(t.hourly_usd > 0.0, "a [[node.type]] needs hourly_usd");
+            rates.extend([t.hourly_usd, t.memory_usd_per_gib_hour]);
+        }
+        anyhow::ensure!(
+            c.node.hourly_usd != 0.0 || !c.node.types.is_empty(),
+            "node.hourly_usd is missing: what does a node cost?"
+        );
         rates.extend(
             c.declared
                 .iter()
@@ -290,10 +321,91 @@ impl Config {
                 "[kubernetes] names unknown class {name}"
             );
         }
-        for (_, cidr) in c.cidrs() {
+        anyhow::ensure!(
+            k.zone_cidrs.is_empty()
+                || (k.same_zone_class.is_some() && k.cross_zone_class.is_some()),
+            "kubernetes.zone_cidrs needs same_zone_class and cross_zone_class"
+        );
+        let subnets = k.zone_cidrs.values().flatten().map(String::as_str);
+        for cidr in c.cidrs().map(|(_, cidr)| cidr).chain(subnets) {
             parse_cidr(cidr)?;
         }
         Ok(c)
+    }
+
+    /// For whoever wrote the sheet: how it was understood.
+    pub fn summary(&self) -> String {
+        let mut out = String::new();
+        let node = |usd: f64, gib: f64, who: &str| {
+            let memory = match gib {
+                0.0 => String::new(),
+                gib => format!(", of it ${gib} per GiB of memory"),
+            };
+            format!("${usd} an hour{memory}: {who}\n")
+        };
+        for t in &self.node.types {
+            let labels: Vec<String> = t.labels.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            let who = format!("nodes with {}", labels.join(" and "));
+            out += &node(t.hourly_usd, t.memory_usd_per_gib_hour, &who);
+        }
+        out += &match (self.node.hourly_usd, self.priced_by_label()) {
+            (0.0, _) => "any other node is refused\n".into(),
+            (usd, true) => node(usd, self.node.memory_usd_per_gib_hour, "every other node"),
+            (usd, false) => node(usd, self.node.memory_usd_per_gib_hour, "every node"),
+        };
+        for c in &self.declared {
+            let ranges = match c.cidrs.len() {
+                _ if c.name == "internet" => "every other public address".into(),
+                0 => "learned from the cluster".into(),
+                n => format!("{n} ranges"),
+            };
+            out += &format!(
+                "${} out, ${} in per GB: {}, {ranges}\n",
+                c.tx_usd_per_gb, c.rx_usd_per_gb, c.name
+            );
+        }
+        for (zone, subnets) in &self.kubernetes.zone_cidrs {
+            out += &format!("zone {zone}: {}\n", subnets.join(", "));
+        }
+        out
+    }
+
+    /// Whether the price depends on the labels of a node.
+    pub fn priced_by_label(&self) -> bool {
+        !self.node.types.is_empty()
+    }
+
+    /// Settles what this node costs. The first type that fits counts. Says so if none
+    /// does and the general price stands in.
+    pub fn choose_price(&mut self, labels: &HashMap<String, String>) -> Result<Option<String>> {
+        let told = |keys: &[&str]| -> Vec<String> {
+            let found = keys.iter().filter_map(|k| Some((k, labels.get(*k)?)));
+            found.map(|(k, v)| format!("{k}={v}")).collect()
+        };
+        let fits = |t: &&NodeType| t.labels.iter().all(|(k, v)| labels.get(k) == Some(v));
+        if let Some(t) = self.node.types.iter().find(fits) {
+            self.node.hourly_usd = t.hourly_usd;
+            self.node.memory_usd_per_gib_hour = t.memory_usd_per_gib_hour;
+            self.node.label = t.labels.values().cloned().collect::<Vec<_>>().join(", ");
+            return Ok(None);
+        }
+        // What the price of a machine depends on, in the words of each provider.
+        let facts = told(&[
+            "node.kubernetes.io/instance-type",
+            "karpenter.sh/capacity-type",
+            "eks.amazonaws.com/capacityType",
+            "cloud.google.com/gke-spot",
+            "kubernetes.azure.com/scalesetpriority",
+            "topology.kubernetes.io/region",
+        ])
+        .join(", ");
+        anyhow::ensure!(
+            self.node.hourly_usd > 0.0,
+            "no price for this node: add a [[node.type]] for {facts}, or a general hourly_usd to [node]"
+        );
+        Ok(Some(format!(
+            "no [[node.type]] fits this node ({facts}); the general price is used"
+        )))
     }
 
     pub fn classes(&self) -> &[Class] {
@@ -314,13 +426,6 @@ impl Config {
     /// Replaces everything learned before.
     pub fn learn_cidrs(&mut self, cidrs: Vec<(u16, String)>) {
         self.learned = cidrs;
-    }
-
-    /// Adds to what is known; a range that changed hands gets its new class.
-    pub fn learn_more_cidrs(&mut self, cidrs: Vec<(u16, String)>) {
-        self.learned
-            .retain(|(_, old)| !cidrs.iter().any(|(_, new)| new == old));
-        self.learned.extend(cidrs);
     }
 
     /// Weakest first: an identical prefix later in the list wins.
@@ -426,10 +531,83 @@ mod tests {
         assert_eq!(name(&c, "10.0.1.1"), "a");
         assert_eq!(name(&c, "10.0.3.1"), "a");
         // A node left, and its range now belongs to one in the other zone.
-        c.learn_more_cidrs(vec![(2, "10.0.3.0/24".into()), (2, "10.0.4.0/24".into())]);
+        c.learn_cidrs(vec![(2, "10.0.3.0/24".into())]);
         assert_eq!(name(&c, "10.0.3.1"), "b");
-        assert_eq!(name(&c, "10.0.4.1"), "b");
         assert_eq!(name(&c, "10.0.1.1"), "a");
+    }
+
+    #[test]
+    fn nodes_have_the_price_of_their_type() {
+        let sheet = |general: &str| {
+            format!(
+                "[node]\n{general}\n[[node.type]]\nlabels={{type='m7i.large', capacity='spot'}}\nhourly_usd=0.04\nmemory_usd_per_gib_hour=0.001\n\
+                 [[node.type]]\nlabels={{type='m7i.large'}}\nhourly_usd=0.10\n[internet]\ntx_usd_per_gb=0.09\nrx_usd_per_gb=0.0\n"
+            )
+        };
+        let labels = |v: &[(&str, &str)]| {
+            v.iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<HashMap<_, _>>()
+        };
+        let mut c = Config::parse(&sheet("")).unwrap();
+        assert!(c.priced_by_label());
+        let spot = labels(&[("type", "m7i.large"), ("capacity", "spot"), ("other", "x")]);
+        assert_eq!(c.choose_price(&spot).unwrap(), None);
+        assert_eq!(
+            (c.node.hourly_usd, c.node.memory_usd_per_gib_hour),
+            (0.04, 0.001)
+        );
+        assert_eq!(c.node.label, "spot, m7i.large");
+
+        let mut c = Config::parse(&sheet("")).unwrap();
+        c.choose_price(&labels(&[("type", "m7i.large")])).unwrap();
+        assert_eq!(
+            (c.node.hourly_usd, c.node.memory_usd_per_gib_hour),
+            (0.10, 0.0)
+        );
+
+        // An unknown type: the general price, and a word about it. Without one, no guess.
+        let large = labels(&[("node.kubernetes.io/instance-type", "r8g.4xlarge")]);
+        let mut c = Config::parse(&sheet("hourly_usd=0.5\nlabel='x'")).unwrap();
+        assert!(c
+            .choose_price(&large)
+            .unwrap()
+            .unwrap()
+            .contains("r8g.4xlarge"));
+        assert_eq!((c.node.hourly_usd, c.node.label.as_str()), (0.5, "x"));
+        let refused = Config::parse(&sheet(""))
+            .unwrap()
+            .choose_price(&large)
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("instance-type=r8g.4xlarge"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn the_example_is_valid_with_everything_in_it_switched_on() {
+        let sheet = include_str!("../../config/prices.example.toml");
+        assert!(!Config::parse(sheet).unwrap().priced_by_label());
+        let on = |l: &str| {
+            let option = l.strip_prefix("# ")?;
+            let key = option.split_once(" = ").map(|(k, _)| k);
+            let is = option.starts_with('[')
+                || key.is_some_and(|k| {
+                    k.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+                });
+            is.then(|| option.to_string())
+        };
+        let all: Vec<String> = sheet.lines().map(|l| on(l).unwrap_or(l.into())).collect();
+        let c = Config::parse(&all.join("\n")).unwrap();
+        assert!(c.priced_by_label() && c.otlp.is_some() && c.clickhouse.is_some());
+        let told = c.summary();
+        assert!(
+            told.contains("instance-type=r7g.xlarge") && told.contains("every other node"),
+            "{told}"
+        );
+        assert!(told.contains("zone us-east-1b: 10.0.32.0/19"), "{told}");
     }
 
     #[test]
@@ -438,6 +616,10 @@ mod tests {
             "[node]\nhourly_usd=0.1\nlabel='x'".to_string(),
             BASE.replace("0.1\n", "-1.0\n"),
             format!("{BASE}[kubernetes]\nsame_zone_class='nope'\n"),
+            format!("{BASE}[kubernetes.zone_cidrs]\na=['10.0.0.0/19']\n"),
+            format!("{BASE}[[node.type]]\nlabels={{}}\nhourly_usd=1.0\n"),
+            format!("{BASE}[[node.type]]\nlabels={{a='b'}}\nhourly_usd=0.0\n"),
+            BASE.replace("hourly_usd=0.1\n", ""),
             format!("{BASE}{}", class("internet", "1.0.0.0/8")),
             format!("{BASE}{}", class("x", "10.0.0.0/99")),
             format!("{BASE}[clickhouse]\nurl='http://x'\ntable='t; DROP'\n"),

@@ -19,8 +19,9 @@ mod report;
 mod symbols;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
+    io::Write,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     process::ExitCode,
@@ -42,10 +43,14 @@ use probes::{cgroup_root, Probes, DROP_NAMES};
 const USAGE: &str = "\
 culprit report --prices FILE [--seconds 60] [--baseline report.json] [--out DIR]
 culprit daemon --prices FILE --state DIR
+culprit show   --state DIR [--json]
+culprit check  --prices FILE
 culprit health --state DIR
 
 report  observes once and writes report.json and report.html
 daemon  repeats every window, learns each workload's baseline, exports, reports changes
+show    prints the last report of the daemon with that state
+check   reads the price sheet and says what is in it, anywhere and without root
 health  fails if the daemon with that state has stopped measuring
 
 Read-only: it never blocks or changes a workload. Needs a kernel with BTF and
@@ -54,6 +59,8 @@ CAP_BPF, CAP_PERFMON, CAP_NET_ADMIN, CAP_SYS_PTRACE, CAP_DAC_READ_SEARCH.";
 /// Kernel maps are drained and our own cost is checked this often.
 const TICK: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(100);
+/// How long to wait for the API server when a node starts and its price depends on it.
+const API_PATIENCE: Duration = Duration::from_secs(120);
 /// Time to send the last rows on exit. Kubernetes allows 30 seconds in all.
 const EXPORT_GRACE: Duration = Duration::from_secs(10);
 
@@ -111,7 +118,7 @@ struct Engine {
     vcpus: usize,
     dropped: [u64; DROP_NAMES.len()],
     note: Option<String>,
-    /// Up to when everything has been read from the kernel.
+    price_note: Option<String>,
     /// Of the node.
     memory_gib: f64,
     heartbeat: Heartbeat,
@@ -119,6 +126,24 @@ struct Engine {
 
 impl Engine {
     fn start(mut cfg: Config) -> Result<Self> {
+        let (mut note, mut price_note) = (None, None);
+        let mut cluster = match k8s::Cluster::connect() {
+            None => None,
+            Some(Err(e)) => {
+                note = Some(format!("not connected: {e:#}"));
+                None
+            }
+            Some(Ok(c)) => Some(c),
+        };
+        if cfg.priced_by_label() {
+            let c = cluster
+                .as_mut()
+                .context("[[node.type]] works on Kubernetes only")?;
+            if let Some(hint) = cfg.choose_price(&own_labels(c)?)? {
+                eprintln!("{hint}");
+                price_note = Some(hint);
+            }
+        }
         let memory_gib = node_memory_gib()?;
         anyhow::ensure!(
             cfg.node.memory_usd_per_gib_hour * memory_gib < cfg.node.hourly_usd,
@@ -133,27 +158,24 @@ impl Engine {
                 "memory has a price, but this node's cgroups do not account for memory"
             );
         }
-        let mut note = None;
-        let cluster = match k8s::Cluster::connect() {
-            None => None,
-            Some(Err(e)) => {
-                note = Some(format!("not connected: {e:#}"));
-                None
+        if let Some(c) = &mut cluster {
+            c.refresh(false);
+            // Nothing is measured yet, so this may take its time.
+            let nodes = c.list_nodes();
+            let known = nodes.and_then(|()| c.update(&[], &HashSet::new()));
+            match known {
+                Ok(()) => note = Some(learn_zones(&mut cfg, c.zones(), &c.how())),
+                Err(e) => note = Some(format!("zones unknown: {e:#}")),
             }
-            Some(Ok(mut c)) => {
-                c.refresh(false);
-                match c.zones() {
-                    Some(Ok(z)) => {
-                        cfg.learn_cidrs(ranges(&cfg, &z));
-                        note = Some(zone_note(&mut cfg, &z));
-                    }
-                    Some(Err(e)) => note = Some(format!("zones unknown: {e:#}")),
-                    None => {}
-                }
-                Some(c)
-            }
-        };
-        let vcpus = thread::available_parallelism()?.get();
+        } else if !cfg.node.zone.is_empty() {
+            let own = Some(cfg.node.zone.clone());
+            let zones = k8s::Zones {
+                own,
+                ..Default::default()
+            };
+            learn_zones(&mut cfg, zones, "");
+        }
+        let vcpus = cores()?;
         let probes = Probes::start(&cfg, cfg.agent.hz, Level::Full.knobs())?;
         let governor = Governor::new(cfg.agent.budget_percent, vcpus);
         let collector = Collector::new(cluster, cfg.agent.java_names);
@@ -166,6 +188,7 @@ impl Engine {
             vcpus,
             dropped,
             note,
+            price_note,
             memory_gib,
             heartbeat: Heartbeat::none(),
         })
@@ -179,11 +202,16 @@ impl Engine {
             return Ok(());
         };
         let mut unplaced: BTreeMap<IpAddr, u64> = BTreeMap::new();
+        let mut seen = HashSet::new();
         for w in workloads {
             for ((class, peer), bytes) in &w.traffic_by_peer {
                 // "10.0.2.7:443", or without a port when it is not known.
                 let with_port = peer.parse::<SocketAddr>().map(|p| p.ip());
-                if let (true, Ok(ip)) = (*class == unknown, with_port.or_else(|_| peer.parse())) {
+                let Ok(ip) = with_port.or_else(|_| peer.parse()) else {
+                    continue;
+                };
+                seen.insert(ip);
+                if *class == unknown {
                     *unplaced.entry(ip).or_default() += bytes;
                     w.unsettled |= !cluster.asked_about(ip);
                 }
@@ -191,21 +219,15 @@ impl Engine {
         }
         let mut largest: Vec<_> = unplaced.into_iter().collect();
         largest.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
-        if let Some(all) = cluster.zones() {
-            let all = all?;
-            self.cfg.learn_cidrs(ranges(&self.cfg, &all));
-            self.note = Some(zone_note(&mut self.cfg, &all));
-        } else if !largest.is_empty() {
-            let new = cluster.locate(largest.into_iter().map(|(ip, _)| ip))?;
-            let new = ranges(&self.cfg, &new);
-            if new.is_empty() {
-                return Ok(());
-            }
-            self.cfg.learn_more_cidrs(new);
-        } else {
-            return Ok(());
+        let largest: Vec<IpAddr> = largest.into_iter().map(|(ip, _)| ip).collect();
+        let done = cluster.update(&largest, &seen);
+        // What it learned before a request failed is good.
+        if cluster.changed() {
+            let (zones, how) = (cluster.zones(), cluster.how());
+            self.note = Some(learn_zones(&mut self.cfg, zones, &how));
+            self.probes.load_zones(&self.cfg)?;
         }
-        self.probes.load_zones(&self.cfg)
+        done
     }
 
     /// Observes for `length` and returns the finished report.
@@ -247,11 +269,10 @@ impl Engine {
             .map(|(n, (now, before))| (n.to_string(), now - before))
             .collect();
         self.dropped = now;
-        let kubernetes = match (self.collector.cluster_status(), &self.note) {
-            (Some(s), Some(n)) => Some(format!("{s}; {n}")),
-            (Some(s), None) => Some(s.into()),
-            (None, n) => n.clone(),
-        };
+        let status = self.collector.cluster_status();
+        let notes = [status, self.note.as_deref(), self.price_note.as_deref()];
+        let notes: Vec<&str> = notes.into_iter().flatten().collect();
+        let kubernetes = (!notes.is_empty()).then(|| notes.join("; "));
         let win = Window {
             unix_time: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
             seconds,
@@ -290,6 +311,59 @@ fn node_memory_gib() -> Result<f64> {
     Ok(kib / 1024.0 / 1024.0)
 }
 
+/// Cores of the node. Not what this process may use: with a CPU limit on the agent
+/// that is less, and every price would be wrong.
+fn cores() -> Result<usize> {
+    let online = fs::read_to_string("/sys/devices/system/cpu/online").unwrap_or_default();
+    match count_cpus(&online) {
+        Some(n) => Ok(n),
+        None => Ok(thread::available_parallelism()?.get()),
+    }
+}
+
+/// "0-3,6" is five.
+fn count_cpus(list: &str) -> Option<usize> {
+    let count = |part: &str| {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        let (first, last): (usize, usize) = (first.parse().ok()?, last.parse().ok()?);
+        last.checked_sub(first).map(|n| n + 1)
+    };
+    list.trim().split(',').map(count).sum()
+}
+
+/// On a node that has just started, the way to the API server may not be there yet.
+fn own_labels(cluster: &mut k8s::Cluster) -> Result<std::collections::HashMap<String, String>> {
+    let give_up = Instant::now() + API_PATIENCE;
+    loop {
+        match cluster.own_labels() {
+            Ok(labels) => return Ok(labels),
+            Err(e) if Instant::now() > give_up || STOP.load(Ordering::Relaxed) => {
+                return Err(e.context("the price of this node depends on its labels"));
+            }
+            Err(_) => thread::sleep(Duration::from_secs(2)),
+        }
+    }
+}
+
+/// Takes over what is known about zones and says so for the report.
+fn learn_zones(cfg: &mut Config, mut z: k8s::Zones, how: &str) -> String {
+    let Some(own) = z.own.clone() else {
+        return "this node has no topology.kubernetes.io/zone label".into();
+    };
+    for (zone, subnets) in &cfg.kubernetes.zone_cidrs {
+        let list = if *zone == own {
+            &mut z.same
+        } else {
+            &mut z.cross
+        };
+        list.extend(subnets.iter().cloned());
+    }
+    cfg.learn_cidrs(ranges(cfg, &z));
+    let note = format!("zone {own}, {how}");
+    cfg.node.zone = own;
+    note
+}
+
 /// Address ranges of nodes with the price classes the operator chose for them.
 fn ranges(cfg: &Config, z: &k8s::Zones) -> Vec<(u16, String)> {
     let of = |class: &Option<String>, ranges: &[String]| -> Vec<(u16, String)> {
@@ -301,15 +375,6 @@ fn ranges(cfg: &Config, z: &k8s::Zones) -> Vec<(u16, String)> {
     let mut all = of(&cfg.kubernetes.same_zone_class, &z.same);
     all.extend(of(&cfg.kubernetes.cross_zone_class, &z.cross));
     all
-}
-
-fn zone_note(cfg: &mut Config, z: &k8s::Zones) -> String {
-    let Some(own) = &z.own else {
-        return "this node has no topology.kubernetes.io/zone label".into();
-    };
-    cfg.node.zone.clone_from(own);
-    let n = z.same.len() + z.cross.len();
-    format!("zone {own}, {n} ranges learned from nodes")
 }
 
 fn warn(what: &str, done: Result<()>) {
@@ -429,39 +494,53 @@ fn run() -> Result<()> {
     }
 }
 
+/// The value of an option, for the commands that take one.
+fn option(name: &str) -> Result<PathBuf> {
+    let value = std::env::args().skip_while(|a| a != name).nth(1);
+    Ok(value.with_context(|| format!("{name} is required"))?.into())
+}
+
+/// Commands that only look at something and answer. `None`: it is none of them.
+fn question(command: &str) -> Option<Result<String>> {
+    Some(match command {
+        "--version" => Ok(format!("culprit {}\n", env!("CARGO_PKG_VERSION"))),
+        "--help" => Ok(format!("{USAGE}\n")),
+        "check" => option("--prices").and_then(|f| Ok(Config::load(&f)?.summary())),
+        "health" => option("--state")
+            .and_then(|d| health::check(&d))
+            .map(|age| format!("measuring, seen {} s ago\n", age.as_secs())),
+        "show" => option("--state").and_then(|d| {
+            let file = d.join("report.json");
+            let text = fs::read_to_string(&file)
+                .with_context(|| format!("no report yet: read {}", file.display()))?;
+            if std::env::args().any(|a| a == "--json") {
+                return Ok(text);
+            }
+            Ok(report::text(&serde_json::from_str(&text)?))
+        }),
+        _ => return None,
+    })
+}
+
 fn main() -> ExitCode {
-    match std::env::args().nth(1).as_deref() {
-        Some("--version") => {
-            println!("culprit {}", env!("CARGO_PKG_VERSION"));
-            return ExitCode::SUCCESS;
-        }
-        Some(symbols::native::COMMAND) => {
-            // Nobody reads what this process would print. It ends with the agent.
-            let end = symbols::native::serve();
-            return end.map_or(ExitCode::FAILURE, |()| ExitCode::SUCCESS);
-        }
-        Some("health") => {
-            let dir = std::env::args().skip_while(|a| a != "--state").nth(1);
-            return match dir.map(|d| health::check(Path::new(&d))) {
-                Some(Ok(age)) => {
-                    println!("measuring, seen {} s ago", age.as_secs());
-                    ExitCode::SUCCESS
-                }
-                Some(Err(e)) => {
-                    eprintln!("error: {e:#}");
-                    ExitCode::FAILURE
-                }
-                None => {
-                    eprintln!("error: --state is required");
-                    ExitCode::FAILURE
-                }
-            };
-        }
-        Some("--help") => {
-            println!("{USAGE}");
-            return ExitCode::SUCCESS;
-        }
-        _ => {}
+    let command = std::env::args().nth(1).unwrap_or_default();
+    if command == symbols::native::COMMAND {
+        // Nobody reads what this process would print. It ends with the agent.
+        let end = symbols::native::serve();
+        return end.map_or(ExitCode::FAILURE, |()| ExitCode::SUCCESS);
+    }
+    if let Some(answer) = question(&command) {
+        return match answer {
+            Ok(text) => {
+                // Whoever reads it may stop early, as `head` does.
+                let _ = std::io::stdout().write_all(text.as_bytes());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: {e:#}");
+                ExitCode::FAILURE
+            }
+        };
     }
     let result = run();
     if std::env::var_os("CULPRIT_MEMORY").is_some() {
@@ -482,6 +561,48 @@ mod tests {
 
     fn parse(s: &str) -> Result<Args> {
         args(s.split_whitespace().map(String::from))
+    }
+
+    #[test]
+    fn subnets_say_the_zone_of_what_is_not_in_the_cluster() {
+        let sheet = "[node]\nhourly_usd=0.1\nzone='eu-1a'\n[internet]\ntx_usd_per_gb=0.09\nrx_usd_per_gb=0.0\n\
+            [[class]]\nname='same'\ntx_usd_per_gb=0.0\nrx_usd_per_gb=0.0\n[[class]]\nname='cross'\ntx_usd_per_gb=0.01\nrx_usd_per_gb=0.01\n\
+            [kubernetes]\nsame_zone_class='same'\ncross_zone_class='cross'\n\
+            [kubernetes.zone_cidrs]\neu-1a=['10.0.0.0/19']\neu-1b=['10.0.32.0/19', '10.0.96.0/19']\n";
+        let mut cfg = Config::parse(sheet).unwrap();
+        let class = |c: &Config, ip: &str| {
+            c.classes()[usize::from(c.class_of(ip.parse().unwrap()))]
+                .name
+                .clone()
+        };
+        assert_eq!(class(&cfg, "10.0.33.7"), config::UNKNOWN);
+        // The same sheet is right on a node of each zone.
+        for (own, near, far) in [
+            ("eu-1a", "10.0.3.7", "10.0.33.7"),
+            ("eu-1b", "10.0.97.7", "10.0.3.7"),
+        ] {
+            let zones = k8s::Zones {
+                own: Some(own.into()),
+                ..Default::default()
+            };
+            learn_zones(&mut cfg, zones, "");
+            assert_eq!(
+                (class(&cfg, near), class(&cfg, far)),
+                ("same".into(), "cross".into()),
+                "{own}"
+            );
+        }
+        assert_eq!(class(&cfg, "10.0.200.1"), config::UNKNOWN);
+    }
+
+    #[test]
+    fn cores_of_the_node() {
+        assert_eq!(count_cpus("0-3\n"), Some(4));
+        assert_eq!(count_cpus("0"), Some(1));
+        assert_eq!(count_cpus("0-3,6,8-9"), Some(7));
+        assert_eq!(count_cpus(""), None);
+        assert_eq!(count_cpus("3-0"), None);
+        assert!(cores().unwrap() >= 1);
     }
 
     #[test]

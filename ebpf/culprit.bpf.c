@@ -193,7 +193,7 @@ struct {
 // CIDR -> traffic class. IPv4 is stored v4-mapped, so one trie serves both.
 struct {
 	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
-	__uint(max_entries, 65536);
+	__uint(max_entries, 1 << 18); // memory is taken when an entry comes in
 	__uint(map_flags, BPF_F_NO_PREALLOC);
 	__type(key, struct lpm_key);
 	__type(value, __u32);
