@@ -102,7 +102,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        network: [flannel, cilium]
+        include:
+          - { network: flannel, kernel: "" }
+          - { network: cilium, kernel: "6.12" }
+    name: two-nodes (${{ matrix.network }})
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -110,11 +113,11 @@ jobs:
         with: { persist-credentials: false }
       - run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils dnsmasq-base
           sudo chmod a+rw /dev/kvm
       - name: Install, incident, upgrade and removal on two nodes
         run: e2e/cluster/two-nodes.sh
-        env: { NETWORK: "${{ matrix.network }}" }
+        env: { NETWORK: "${{ matrix.network }}", KERNEL: "${{ matrix.kernel }}" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with: { name: "two-nodes-${{ matrix.network }}", path: "target/cluster\ntarget/node-b/console.log", retention-days: 14 }

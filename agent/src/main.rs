@@ -59,6 +59,10 @@ CAP_BPF, CAP_PERFMON, CAP_NET_ADMIN, CAP_SYS_PTRACE, CAP_DAC_READ_SEARCH.";
 /// Kernel maps are drained and our own cost is checked this often.
 const TICK: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(100);
+/// How long what was learned may be in memory only: halfway through a workload, and
+/// when it is complete.
+const SAVE: Duration = Duration::from_secs(600);
+const SAVE_LEARNED: Duration = Duration::from_secs(30);
 /// How long to wait for the API server when a node starts and its price depends on it.
 const API_PATIENCE: Duration = Duration::from_secs(120);
 /// Time to send the last rows on exit. Kubernetes allows 30 seconds in all.
@@ -389,15 +393,14 @@ fn save(r: &Report, dir: &Path) -> Result<()> {
 }
 
 fn once(a: &Args, cfg: Config) -> Result<()> {
-    let known = match &a.baseline {
-        None => Known::new(),
+    let before: Option<Report> = match &a.baseline {
+        None => None,
         Some(p) => {
             let text = fs::read_to_string(p).with_context(|| format!("read {}", p.display()))?;
-            let r =
-                serde_json::from_str(&text).with_context(|| format!("parse {}", p.display()))?;
-            baseline::known(&r)
+            serde_json::from_str(&text).with_context(|| format!("parse {}", p.display()))?
         }
     };
+    let known = before.as_ref().map(baseline::known).unwrap_or_default();
     let seconds = a.seconds.unwrap_or(cfg.agent.window_seconds);
     let mut engine = Engine::start(cfg)?;
     eprintln!("watching for {seconds}s ...");
@@ -426,6 +429,7 @@ fn daemon(a: &Args, cfg: Config) -> Result<()> {
         "watching {node}, one report every {}s ...",
         length.as_secs()
     );
+    let (mut unsaved, mut learned, mut saved) = (false, false, Instant::now());
     while !STOP.load(Ordering::Relaxed) {
         let mut r = engine.window(length, &baseline.known(need), exporters.lost_rows())?;
         let changes = tracker.settle(&mut r, confirm);
@@ -447,8 +451,14 @@ fn daemon(a: &Args, cfg: Config) -> Result<()> {
         }
         let learning = baseline.learning(need);
         let lesson = baseline.observe(&r, need, accept);
-        if lesson.changed {
+        // On a busy node somebody is always being learned. The disk need not know at
+        // once: whatever a crash takes away is learned again.
+        unsaved |= lesson.changed;
+        learned |= lesson.learned;
+        let patience = if learned { SAVE_LEARNED } else { SAVE };
+        if unsaved && saved.elapsed() >= patience {
             warn("save the baseline", baseline.save(&file));
+            (unsaved, learned, saved) = (false, false, Instant::now());
         }
         if learning > 0 && baseline.learning(need) == 0 {
             eprintln!("baseline learned for all workloads seen so far");
@@ -457,6 +467,9 @@ fn daemon(a: &Args, cfg: Config) -> Result<()> {
             let days = accept / 24 / 3600;
             eprintln!("{name}: ${usd:.2}/month for {days} days is its normal cost from now on");
         }
+    }
+    if unsaved {
+        warn("save the baseline", baseline.save(&file));
     }
     exporters.finish(EXPORT_GRACE);
     Ok(())

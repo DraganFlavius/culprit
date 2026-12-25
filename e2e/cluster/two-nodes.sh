@@ -5,7 +5,9 @@
 # quota as on GKE, a CPU limit on the agent.
 # NETWORK=cilium: pods get addresses from a pool that no node object mentions, and
 # there is no kube-proxy.
-# Needs what e2e/k3s/run.sh needs, and qemu-system-x86, qemu-utils, cloud-image-utils, KVM.
+# KERNEL=6.12: that of the nodes since EKS 1.33, in place of 6.1.
+# Needs what e2e/k3s/run.sh needs, and qemu-system-x86, qemu-utils, cloud-image-utils,
+# dnsmasq-base, KVM.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 bin=$PWD/target/k3s/bin vm=$PWD/target/node-b
@@ -23,12 +25,7 @@ ssh-keygen -q -t ed25519 -N "" -f "$vm/key"
 printf '#cloud-config\nssh_authorized_keys: ["%s"]\n' "$(cat "$vm/key.pub")" > "$vm/user-data"
 printf 'instance-id: node-b\nlocal-hostname: node-b\n' > "$vm/meta-data"
 mac=52:54:00:12:34:56 net=192.168.77
-cat > "$vm/network" <<C
-version: 2
-ethernets:
-  eth0: { match: { macaddress: "$mac" }, addresses: [$net.2/24], gateway4: $net.1, nameservers: { addresses: [1.1.1.1, 8.8.8.8] } }
-C
-cloud-localds --network-config="$vm/network" "$vm/seed.img" "$vm/user-data" "$vm/meta-data"
+cloud-localds "$vm/seed.img" "$vm/user-data" "$vm/meta-data"
 
 cleanup() {
   status=$?
@@ -39,6 +36,7 @@ cleanup() {
   kill %1 2>/dev/null || true
   sudo systemctl stop culprit-k3s 2>/dev/null || true
   sudo pkill -9 -f "$bin/|containerd-shim-runc-v2 -namespace k8s.io" || true
+  sudo pkill -F "$vm/dnsmasq.pid" 2>/dev/null || true
   sudo ip link del tap0 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -47,6 +45,8 @@ sudo ip addr add $net.1/24 dev tap0; sudo ip link set tap0 up
 echo 1 | sudo tee /proc/sys/net/ipv4/ip_forward >/dev/null
 sudo iptables -t nat -A POSTROUTING -s $net.0/24 ! -d $net.0/24 -j MASQUERADE
 sudo iptables -I FORWARD -i tap0 -j ACCEPT; sudo iptables -I FORWARD -o tap0 -j ACCEPT
+sudo dnsmasq --conf-file=/dev/null --port=0 --interface=tap0 --bind-interfaces --pid-file="$vm/dnsmasq.pid" \
+  --dhcp-range=$net.2,$net.2,12h --dhcp-option=option:dns-server,1.1.1.1,8.8.8.8
 qemu-system-x86_64 -accel kvm -cpu host -smp 2 -m 4G -display none -serial "file:$vm/console.log" \
   -drive "file=$vm/$disk,if=virtio" -drive "file=$vm/seed.img,if=virtio,format=raw" \
   -netdev tap,id=n,ifname=tap0,script=no,downscript=no -device virtio-net-pci,netdev=n,mac=$mac &
@@ -56,6 +56,12 @@ within() { # seconds command...
   local end=$((SECONDS + $1)); shift
   until "$@" >/dev/null 2>&1; do [ $SECONDS -lt $end ] || { echo "gave up: $*"; return 1; }; sleep 3; done; }
 within 180 in_vm true
+if [ -n "${KERNEL:-}" ]; then
+  in_vm "sudo dnf install -y -q kernel$KERNEL && sudo grubby --set-default /boot/vmlinuz-\$(rpm -q --qf '%{version}-%{release}.%{arch}' kernel$KERNEL)" >/dev/null
+  in_vm sudo reboot || true
+  sleep 5
+  within 120 in_vm "uname -r | grep -q '^$KERNEL'"
+fi
 in_vm "grep PRETTY /etc/os-release; uname -r; getenforce"
 
 # As on GKE: these priorities only where a quota allows them.

@@ -228,6 +228,8 @@ impl Default for Risk {
     }
 }
 
+/// The class of whatever no range matches.
+pub const INTERNET: u16 = 0;
 pub const LOOPBACK: &str = "loopback";
 pub const UNKNOWN: &str = "unknown-zone";
 

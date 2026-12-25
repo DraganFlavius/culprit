@@ -18,7 +18,7 @@ use culprit_abi as abi;
 
 use crate::{
     cgroup_path::parse_cgroup_path,
-    config::{Config, LOOPBACK},
+    config::{Config, INTERNET, LOOPBACK},
     k8s::Cluster,
     net::address,
     probes::{cgroup_root, Probes, SignalKind},
@@ -72,6 +72,10 @@ pub struct Workload {
     pub unsettled: bool,
 }
 
+/// Internet destinations remembered of one process, and of one workload. Whoever has
+/// more talks to everybody, a proxy for example, and a new one says nothing.
+pub const MANY_PEERS: usize = 256;
+
 /// What a process has done since it started. Outlives the window: a stolen token
 /// stays stolen in the next report.
 #[derive(Default, Clone)]
@@ -84,6 +88,25 @@ struct Evidence {
     sensitive: Vec<String>,
     bpf_loads: u64,
     connects: BTreeMap<(String, u16, u16), u64>,
+}
+
+impl Evidence {
+    /// Keeps what a judgement can rest on: the cloud's metadata service and the
+    /// internet. Peers in the cluster change with every rollout, and a process that
+    /// runs for months has seen them all.
+    fn connected(&mut self, cfg: &Config, ip: IpAddr, port: u16, class: u16, times: u64) {
+        let address = ip.to_string();
+        let telling = cfg.risk.metadata_addrs.contains(&address)
+            || class == INTERNET && cfg.risk.mining_ports.contains(&port);
+        let peer = (address, port, class);
+        if let Some(n) = self.connects.get_mut(&peer) {
+            *n += times;
+        } else if telling && self.connects.len() < 2 * MANY_PEERS
+            || class == INTERNET && self.connects.len() < MANY_PEERS
+        {
+            self.connects.insert(peer, times);
+        }
+    }
 }
 
 pub struct Collector {
@@ -344,12 +367,8 @@ impl Collector {
         let loopback = cfg.class_id(LOOPBACK);
         for (key, n) in &d.conns {
             if Some(key.class_id) != loopback {
-                let peer = (address(&key.peer).to_string(), key.peer_port, key.class_id);
-                *self
-                    .evidence(key.tgid, key.cgroup)
-                    .connects
-                    .entry(peer)
-                    .or_default() += n;
+                let e = self.evidence(key.tgid, key.cgroup);
+                e.connected(cfg, address(&key.peer), key.peer_port, key.class_id, *n);
             }
         }
         self.scan_cgroups();
@@ -481,8 +500,7 @@ impl Collector {
                     .keys()
                     .any(|(a, q, _)| *a == addr.to_string() && *q == port);
                 if !known && !addr.is_loopback() {
-                    e.connects
-                        .insert((addr.to_string(), port, cfg.class_of(addr)), 1);
+                    e.connected(cfg, addr, port, cfg.class_of(addr), 1);
                 }
             }
         }
@@ -618,6 +636,31 @@ mod tests {
             "[node]\nhourly_usd=0.1\nlabel='x'\n[internet]\ntx_usd_per_gb=0.09\nrx_usd_per_gb=0.0",
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_proxy_that_runs_for_months_does_not_fill_the_memory() {
+        let mut cfg = cfg();
+        cfg.learn_cidrs(vec![]);
+        let ip = |n: u32| IpAddr::from(Ipv4Addr::from(0x0808_0000 + n));
+        let mut e = Evidence::default();
+        let pod: IpAddr = "10.0.0.7".parse().unwrap();
+        e.connected(&cfg, pod, 8080, cfg.unknown_zone(), 1);
+        assert!(e.connects.is_empty(), "peers in the cluster come and go");
+        for n in 0..100_000 {
+            e.connected(&cfg, ip(n), 443, INTERNET, 1);
+        }
+        assert_eq!(e.connects.len(), MANY_PEERS);
+        // What tells is still seen after that.
+        e.connected(&cfg, ip(200_000), 3333, INTERNET, 1);
+        let metadata = "169.254.169.254".parse().unwrap();
+        e.connected(&cfg, metadata, 80, cfg.unknown_zone(), 1);
+        e.connected(&cfg, metadata, 80, cfg.unknown_zone(), 1);
+        assert_eq!(e.connects.len(), MANY_PEERS + 2);
+        assert_eq!(
+            e.connects[&("169.254.169.254".into(), 80, cfg.unknown_zone())],
+            2
+        );
     }
 
     #[test]

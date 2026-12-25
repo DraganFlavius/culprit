@@ -12,14 +12,14 @@ hourly_usd = 0.1008   # what you really pay: spot, savings plan, negotiated
 # cluster = "prod-eu"  # copied to exported rows; the zone is learned from Kubernetes
 
 # Nodes that cost something else, told apart by their labels in Kubernetes. The first
-# that fits counts. Without hourly_usd above, a node that fits none is refused.
+# that fits counts. Without hourly_usd above, a node that fits none is refused. The
+# price of memory can stand here too.
 # [[node.type]]
 # labels = { "node.kubernetes.io/instance-type" = "m7i.large", "karpenter.sh/capacity-type" = "spot" }
 # hourly_usd = 0.0374
 # [[node.type]]
 # labels = { "node.kubernetes.io/instance-type" = "r7g.xlarge" }
 # hourly_usd = 0.2142
-# memory_usd_per_gib_hour = 0.0027
 
 # Anything public that no CIDR below matches. A private address that no CIDR
 # matches is reported as "unknown-zone" and never priced.

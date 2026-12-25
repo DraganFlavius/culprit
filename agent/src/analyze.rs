@@ -6,8 +6,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    collect::{connects_pods, is_system, starts_containers, Hits, Process, Workload, GIB},
-    config::{Config, UNKNOWN},
+    collect::{
+        connects_pods, is_system, starts_containers, Hits, Process, Workload, GIB, MANY_PEERS,
+    },
+    config::{Config, INTERNET, UNKNOWN},
     governor::{Level, Overhead},
 };
 
@@ -206,7 +208,7 @@ struct Prices {
 pub const NOTABLE_BYTES: u64 = 1 << 20;
 
 /// What each workload looked like when it was healthy.
-pub type Known = HashMap<String, WorkloadReport>;
+pub type Known<'a> = HashMap<&'a str, &'a WorkloadReport>;
 
 pub fn analyze(cfg: &Config, win: &Window, workloads: &[Workload], known: &Known) -> Report {
     // No more CPU can be used than there is. If it looks so, by some milliseconds
@@ -225,7 +227,7 @@ pub fn analyze(cfg: &Config, win: &Window, workloads: &[Workload], known: &Known
     };
     let mut out: Vec<WorkloadReport> = workloads
         .iter()
-        .map(|w| one(cfg, win, prices, w, known.get(&w.name)))
+        .map(|w| one(cfg, win, prices, w, known.get(w.name.as_str()).copied()))
         .filter(|w| {
             w.usd_month >= 0.005
                 || w.risks.iter().any(|r| r.score >= SUSPICIOUS)
@@ -438,7 +440,10 @@ fn one(
     let known_peers = w
         .processes
         .values()
-        .flat_map(|p| p.connects.keys().map(|(a, port, _)| format!("{a}:{port}")))
+        .flat_map(|p| p.connects.keys())
+        .filter(|(_, _, class)| *class == INTERNET)
+        .map(|(a, port, _)| format!("{a}:{port}"))
+        .take(MANY_PEERS)
         .collect();
     let known_habits = w.processes.values().flat_map(|p| habits(cfg, p)).collect();
     functions.truncate(KEPT_FUNCTIONS);
@@ -606,7 +611,7 @@ fn score(
     let peers = |pick: &dyn Fn(&str, u16) -> bool| -> Vec<String> {
         p.connects
             .keys()
-            .filter(|(a, port, class)| *class == 0 && pick(a, *port))
+            .filter(|(a, port, class)| *class == INTERNET && pick(a, *port))
             .map(|(a, port, _)| format!("{a}:{port}"))
             .collect()
     };
@@ -629,7 +634,9 @@ fn score(
     }
     let new = peers(&|a, port| {
         !cfg.risk.mining_ports.contains(&port)
-            && base.is_some_and(|b| !b.known_peers.contains(&format!("{a}:{port}")))
+            && base.is_some_and(|b| {
+                b.known_peers.len() < MANY_PEERS && !b.known_peers.contains(&format!("{a}:{port}"))
+            })
     });
     if let Some(n) = new.first() {
         add(10, format!("new internet destination {n}{}", more(&new)));
