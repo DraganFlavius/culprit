@@ -14,10 +14,10 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 out=$PWD/target/k3s
 state=/var/lib/culprit
-k3s=v1.36.0+k3s1 helm=v3.18.6 cilium=1.18.4
+k3s=v1.37.1+k3s1 helm=v3.18.6 cilium=1.18.4
 case $(uname -m) in
-  x86_64) arch=amd64 binary=k3s sum=efa953454c8f7bf8d9d35c2dad2a76c9bdaac6860d60361629a3a2719009876b ;;
-  aarch64) arch=arm64 binary=k3s-arm64 sum=5a4e4e76ddacb7997384746992439b9a75ed930d8d2b9caf1938571d416d8a0e ;;
+  x86_64) arch=amd64 binary=k3s sum=92b94582eb7b34a8cf532e6006842b9ed215a6783cf56a3dd6271fd35243b2c0 ;;
+  aarch64) arch=arm64 binary=k3s-arm64 sum=a1561ca4aef8b99f5588a840d4468ac39c8c1cd92470bbcb9634823fa221741a ;;
 esac
 [ "${KUBERNETES:-}" != oldest ] || k3s=v1.25.16+k3s4 sum=6e35d44f6b026c30537e22c9033dd1c959b8ea9714795ce688f7baadf445eacc
 export KUBECONFIG=$out/kubeconfig PATH=$out/bin:$PATH
