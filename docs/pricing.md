@@ -2,6 +2,8 @@
 
 You enter prices; the agent never invents them. Use what you really pay (spot, savings plans, negotiated rates), not the list price.
 
+One sheet serves a whole cluster. `[[node.type]]` gives nodes a price by their Kubernetes labels, such as `node.kubernetes.io/instance-type` and the label for spot; the first entry that fits counts. A node that fits none has the general price of `[node]`, or is refused if there is none.
+
 ## CPU
 
 ```
@@ -45,7 +47,11 @@ class_usd          = sent_GiB × tx_usd_per_gb + received_GiB × rx_usd_per_gb
 function_net_usd   = class_usd × function_bytes_sampled / class_bytes_sampled
 ```
 
-The class (same zone, cross zone, cross region, internet or your own) comes from the destination address and the CIDRs in your price sheet. On Kubernetes, node zones are learned from `topology.kubernetes.io/zone`. Cross-zone traffic is billed in both directions, and each node reports its own half.
+The class (same zone, cross zone, cross region, internet or your own) comes from the destination address and the CIDRs in your price sheet. On Kubernetes, node zones are learned from `topology.kubernetes.io/zone`, and pods are where their node is. `[kubernetes.zone_cidrs]` says in which zone each subnet is, for databases and other peers that are not in the cluster; every node then judges from its own zone.
+
+Traffic to a cloud's own services often goes to public addresses and costs nothing or less, S3 in the same region for example. Give their ranges a class; `deploy/price-sheet.py` does that for S3 and DynamoDB.
+
+Cross-zone traffic is billed in both directions, and each node reports its own half.
 
 One sample is taken per 64 KiB, at most 40 a second and core. Traffic too small for a sample stays on its own line, `[not sampled]`, so functions always add up to their workload.
 

@@ -2,6 +2,23 @@
 
 What changed for whoever runs culprit. The newest version comes first.
 
+## 0.3.0
+
+For managed and mixed clusters.
+
+- **Traffic between zones has a price on EKS too**, and with Calico or Cilium in address pools of their own. Before, those pods stayed `unknown-zone`, or could be placed in the wrong zone if their addresses overlapped with another node's range.
+- **Nodes with different prices** in one release: `[[node.type]]` picks a price by label, for instance types and spot.
+- **Subnets by zone** with `[kubernetes.zone_cidrs]`: databases and caches outside the cluster get the right price from every node.
+- **`deploy/price-sheet.py`** writes the price sheet of a cluster on AWS. `culprit check` says how a sheet is understood, `culprit show` prints the last report of a node.
+- **A CPU limit on the agent** no longer changes the price of a core.
+- **Clusters of thousands of nodes:** the list of nodes is read in small pieces and in the background. Tested with 5,000.
+- **Memory has a limit** where proxies talk to ever new addresses and jobs have ever new names.
+- **No alarm for the first container after a quiet hour.** Newer versions of runc load small eBPF programs of their own.
+- **Loaded eBPF programs** are read from the kernel's copy of the request, so the type can no longer be hidden.
+- **Chart:** leaves out Windows, Fargate and virtual nodes, brings the quota that GKE asks for and the role binding that OpenShift asks for, and mounts one host path less.
+
+Upgrade with `helm upgrade`. Price sheets for 0.2.0 stay valid. If you set `affinity` yourself, compare it with the new default.
+
 ## 0.2.0
 
 The first public release.

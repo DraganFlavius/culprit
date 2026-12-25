@@ -47,7 +47,7 @@ flowchart LR
 
 **Price the pod, not the Service.** An application connects to a virtual address. The agent watches NAT choose the backend and imports connections that were open before it started. A private address it cannot place is listed as `unknown-zone` and never priced.
 
-**Load the API server by peers, not by cluster size.** An agent lists its own pods each minute and all nodes when it starts, then a few times a day. A node that joins in between is looked up once, by an address it was seen talking from. A failed request pauses all others for half a minute, so a slow API server never delays the measuring for long.
+**Load the API server by peers, not by cluster size.** An agent lists its own pods each minute and all nodes when it starts, then a few times a day. The address range in a node object says where that node's pods are, but only if the pods of the own node are in theirs: EKS leaves it empty, Calico and Cilium may use other addresses. Whatever it does not explain is looked up once per address, when it gets traffic, and confirmed every half hour. A failed request pauses all others for half a minute, so a slow API server never delays the measuring for long.
 
 **Stay inside a budget.** The agent times its own probes. Above `budget_percent` it sheds detail in steps: fewer stacks, then estimated network, then no network. CPU and security stay on. Estimated traffic never raises a cost alarm.
 
