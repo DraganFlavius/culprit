@@ -24,7 +24,7 @@ sudo ip link add farnet type dummy
 sudo ip addr add 10.200.0.7/32 dev farnet
 target/k3s/shop/loads sink & disown
 sudo systemd-run -q --unit=culprit-k3s -p Delegate=yes -p KillMode=process -p LimitNOFILE=1048576 "$bin/k3s" server \
-  --disable traefik,servicelb,metrics-server,local-storage --cluster-cidr=100.64.0.0/10 --node-name node-a --node-label topology.kubernetes.io/zone=eu-1a,pool=general \
+  --disable traefik,servicelb,metrics-server,local-storage --cluster-cidr=100.64.0.0/10 --node-name node-a --node-label topology.kubernetes.io/zone=eu-1a --node-label pool=general \
   --kube-controller-manager-arg='controllers=*,-node-lifecycle-controller,-pod-garbage-collector-controller,-taint-eviction-controller' \
   --write-kubeconfig "$KUBECONFIG" --write-kubeconfig-mode 644
 within 120 kubectl wait --for=condition=Ready node/node-a --timeout=5s

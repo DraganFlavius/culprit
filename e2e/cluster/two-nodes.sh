@@ -93,7 +93,7 @@ spec: { hard: { pods: "1000" }, scopeSelector: { matchExpressions: [{ scopeName:
 C
 in_vm "sudo install -m 755 /dev/stdin /usr/local/bin/k3s" < "$bin/k3s"
 in_vm sudo systemd-run -q --unit=k3s-agent -p Delegate=yes -p KillMode=process -p LimitNOFILE=1048576 /usr/local/bin/k3s agent \
-  --server https://$net.1:6443 --token "$token" --node-name node-b --node-ip $net.2 --node-label topology.kubernetes.io/zone=eu-1b,pool=spot "${agent[@]}"
+  --server https://$net.1:6443 --token "$token" --node-name node-b --node-ip $net.2 --node-label topology.kubernetes.io/zone=eu-1b --node-label pool=spot "${agent[@]}"
 within 180 kubectl get node node-b
 if [ "${NETWORK:-}" = cilium ]; then
   helm install cilium cilium --repo https://helm.cilium.io --version 1.18.4 --namespace kube-system --set kubeProxyReplacement=true \

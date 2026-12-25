@@ -11,10 +11,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: soak-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   soak:
     runs-on: ubuntu-24.04
