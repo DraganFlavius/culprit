@@ -38,7 +38,11 @@ helm install culprit oci://ghcr.io/draganflavius/charts/culprit --version 0.3.0 
 
 The chart names the image by its digest, and both are signed: [SECURITY.md](SECURITY.md) shows how to verify them. To build your own, use the `Dockerfile` and set `image.repository`.
 
-It needs neither privileged mode nor `CAP_SYS_ADMIN`, and refuses to start without your prices. [SECURITY.md](SECURITY.md) lists what it can access and what it records, [docs/operations.md](docs/operations.md) how to roll it out, watch and remove it.
+For Grafana and Prometheus there are [a dashboard and alerts](docs/export.md#grafana). Here with the numbers of a made-up shop:
+
+[![The bill by workload, function and destination, and what changed since last week](docs/dashboard.png)](docs/export.md#grafana)
+
+The agent needs neither privileged mode nor `CAP_SYS_ADMIN`, and refuses to start without your prices. [SECURITY.md](SECURITY.md) lists what it can access and what it records, [docs/operations.md](docs/operations.md) how to roll it out, watch and remove it.
 
 ## How far to trust the numbers
 

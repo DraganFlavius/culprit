@@ -97,6 +97,19 @@ jobs:
         if: always()
         with: { name: "kubernetes-${{ matrix.network }}${{ matrix.version }}", path: "target/k3s\n!target/k3s/bin\n!target/k3s/shop\n!target/k3s/kubeconfig", retention-days: 14 }
 
+  # On a real Grafana and Prometheus. That the metrics exist is checked with a real
+  # collector in runner-kernel.
+  dashboards:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: e2e/grafana/run.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: dashboard, path: target/grafana/dashboard.png, retention-days: 14 }
+
   # Two nodes in two zones, one with the system of EKS nodes.
   two-nodes:
     strategy:

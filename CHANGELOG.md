@@ -10,6 +10,7 @@ For managed and mixed clusters.
 - **Nodes with different prices** in one release: `[[node.type]]` picks a price by label, for instance types and spot.
 - **Subnets by zone** with `[kubernetes.zone_cidrs]`: databases and caches outside the cluster get the right price from every node.
 - **`deploy/price-sheet.py`** writes the price sheet of a cluster on AWS. `culprit check` says how a sheet is understood, `culprit show` prints the last report of a node.
+- **A Grafana dashboard and Prometheus alerts**, in `deploy/grafana` and `deploy/prometheus`.
 - **A CPU limit on the agent** no longer changes the price of a core.
 - **Clusters of thousands of nodes:** the list of nodes is read in small pieces and in the background. Tested with 5,000.
 - **Memory has a limit** where proxies talk to ever new addresses and jobs have ever new names.
