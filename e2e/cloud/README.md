@@ -6,7 +6,7 @@
 
 The workflow [`EKS`](../../.github/workflows/eks.yml) creates a cluster, runs the test and deletes the cluster. The cluster has an x86 node with Amazon Linux 2023, one with Bottlerocket and SELinux, and in another zone an ARM node at the spot price.
 
-**Prepare the account once.** Best is an account that is used for nothing else.
+**Prepare the account once.** Best is an account that is used for nothing else. If you open one for this, choose [*Sign up for AWS (advanced)*](https://docs.aws.amazon.com/accounts/latest/reference/getting-started.html) and the paid plan. The simpler sign-up picks a region by itself and does not offer every service.
 
 1. In the AWS console choose the region Frankfurt (`eu-central-1`), then CloudFormation → *Create stack* → *Upload a template file*: [`aws-account.yaml`](aws-account.yaml).
 2. Stack name: `culprit-test`. Enter your address for the budget alarm. Confirm that the stack may create IAM roles.
