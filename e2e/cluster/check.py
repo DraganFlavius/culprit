@@ -53,7 +53,9 @@ for name, r in incident.items():
     bare = [w["name"] for w in r["workloads"] if w["name"].startswith(("pod ", "cgroup:")) or "kubepods" in w["name"]]
     check("every container has a name", not bare, bare)
 
-want = {A: {"cache/cache", "sessions/worker", "backup/worker", "reports/worker", "checkout/api"}, B: {"archive/store", "web/web"}}
+# Without the cache: on a fast node it costs less than half a cent a month, and what costs
+# so little is not listed. That traffic to it is free is checked at the sender below.
+want = {A: {"sessions/worker", "backup/worker", "reports/worker", "checkout/api"}, B: {"archive/store", "web/web"}}
 for node, shop in want.items():
     names = {w["name"] for w in incident[node]["workloads"]}
     check(f"the shop is there: {node}", {f"culprit-test/{s}" for s in shop} <= names, sorted(n for n in names if "/" in n))
